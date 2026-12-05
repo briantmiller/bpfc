@@ -1975,10 +1975,16 @@ void compile_get_field(int base_offset, int extract_size, const char *var) {
     } 
     else emit(BPF_LDX_MEM(BPF_DW, BPF_REG_1, BPF_REG_8, 0));
 
+    /* the field's own width decides the swap: a 2-byte port read into a
+     * 4- or 8-byte variable is still the port (it used to be swapped at the
+     * variable's width, giving port << 16) */
+    if (extract_size != 6 && v_sz < extract_size) {
+        fprintf(stderr, "Error: get: %s is %d bytes, the field %d\n", var, v_sz, extract_size);
+        exit(1);
+    }
     #if defined(HOST_LITTLE_ENDIAN)
-    //TODO: Handle 6-byte MAC
-    if (v_sz > 1 && extract_size != 6)
-        emit(((struct bpf_insn){.code=BPF_END|BPF_ALU|BPF_TO_BE, .dst_reg=BPF_REG_1, .imm=8 * v_sz}));
+    if (extract_size > 1 && extract_size != 6)
+        emit(((struct bpf_insn){.code=BPF_END|BPF_ALU|BPF_TO_BE, .dst_reg=BPF_REG_1, .imm=8 * extract_size}));
     /*if (extract_size==6)
         emit(((struct bpf_insn){.code=BPF_ALU64|BPF_RSH|BPF_K, .dst_reg=BPF_REG_1, .imm=16}));*/
     #endif
@@ -2570,8 +2576,8 @@ void compile_set_field(int base_offset, int size, uint32_t net_val, const char *
         else if (v_sz == 4) emit(BPF_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_10, v_off));
         else emit(BPF_LDX_MEM(BPF_DW, BPF_REG_1, BPF_REG_10, v_off));
 #if defined(HOST_LITTLE_ENDIAN)
-	if (v_sz > 1)
-	    emit(((struct bpf_insn){.code=BPF_END|BPF_ALU|BPF_TO_BE, .dst_reg=BPF_REG_1, .imm=v_sz * 8}));
+	if (size > 1)
+	    emit(((struct bpf_insn){.code=BPF_END|BPF_ALU|BPF_TO_BE, .dst_reg=BPF_REG_1, .imm=size * 8}));
 #endif
     } else {
         emit(BPF_MOV64_IMM(BPF_REG_1, net_val));
