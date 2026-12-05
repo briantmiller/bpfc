@@ -107,7 +107,6 @@ calc or W %T;
 free NOW;
 insert-l2 8 0x88B5;
 set val T %W;
-calc hton T 64;
 set bytes 14 8 %T;
 free W;
 

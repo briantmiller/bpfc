@@ -635,13 +635,11 @@ match val %FIB_RESULT eq 0;
   calc lsh MPLS1 3; calc or MPLS1 0;  # traffic class
   calc lsh MPLS1 1; calc or MPLS1 0;  # bottom of stack: not the last label
   calc lsh MPLS1 8; calc or MPLS1 225;
-  calc bswap MPLS1;
   # Pseudowire label 16: bottom of stack 1
   set val MPLS2 16;
   calc lsh MPLS2 3; calc or MPLS2 0;
   calc lsh MPLS2 1; calc or MPLS2 1;
   calc lsh MPLS2 8; calc or MPLS2 225;
-  calc bswap MPLS2;
   set bytes 14 4 %MPLS1;
   set bytes 18 4 %MPLS2;
   set eth-proto 0x8847;
@@ -799,15 +797,15 @@ The kernel stays the control plane (routes, neighbours, `ip rule`, FRR, ...), an
 
 # dec-ttl: IPv4 TTL - 1, with the header checksum updated incrementally
 # (RFC 1141: the checksum goes up by 0x0100, with the end-around carry).
-# get bytes gives host order; set bytes %VAR writes the variable as it is,
-# so the checksum is turned back to network order first.
+# get bytes reads the checksum as a number and set bytes writes it back in
+# network order.
 define dec-ttl;
   decl TTL_$UNIQUE 1; decl CK_$UNIQUE 4; decl CY_$UNIQUE 4;
   get bytes 22 1 TTL_$UNIQUE; calc sub TTL_$UNIQUE 1; set bytes 22 1 %TTL_$UNIQUE;
   get bytes 24 2 CK_$UNIQUE; calc add CK_$UNIQUE 0x100;
   set val CY_$UNIQUE %CK_$UNIQUE; calc rsh CY_$UNIQUE 16;
   calc and CK_$UNIQUE 0xffff; calc add CK_$UNIQUE %CY_$UNIQUE;
-  calc hton CK_$UNIQUE 16; set bytes 24 2 %CK_$UNIQUE;
+  set bytes 24 2 %CK_$UNIQUE;
 end-define;
 ```
 
@@ -887,7 +885,7 @@ match tcp; match tcp-flags SYN;
     if K eq 1; calc add O 1; next-repeat; end-if;               # NOP
     if K eq 2;                                                  # MSS: kind 2, length 4
       calc add O 2; get bytes %O 2 M;
-      if M gt $MSS; set val M $MSS; calc hton M 16; set bytes %O 2 %M; set val CH 1; end-if;
+      if M gt $MSS; set val M $MSS; set bytes %O 2 %M; set val CH 1; end-if;
       break-repeat;
     end-if;
     calc add O 1; get bytes %O 1 L; calc add O %L; calc sub O 1;   # other option: skip its length

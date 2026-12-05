@@ -61,7 +61,6 @@ decl CB 8;
 set val CB %W;
 calc rsh CB 32;
 calc and CB 0xFFFF;
-calc hton CB 16;
 decl CODE 8;
 set val CODE %W;
 calc rsh CODE 16;

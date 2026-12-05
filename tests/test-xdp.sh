@@ -199,8 +199,8 @@ rz() { # rz <case> <program>: the program changes XB's frame and redirects it to
 }
 mpls_words() { # the README / test-mpls.sh label arithmetic: next-hop label 20, PW label 16, TTL 225
 	echo "decl MPLS1 4; decl MPLS2 4;
-	set val MPLS1 20; calc lsh MPLS1 3; calc or MPLS1 0; calc lsh MPLS1 1; calc or MPLS1 0; calc lsh MPLS1 8; calc or MPLS1 225; calc bswap MPLS1;
-	set val MPLS2 16; calc lsh MPLS2 3; calc or MPLS2 0; calc lsh MPLS2 1; calc or MPLS2 1; calc lsh MPLS2 8; calc or MPLS2 225; calc bswap MPLS2;" | tr -d '\n\t'
+	set val MPLS1 20; calc lsh MPLS1 3; calc or MPLS1 0; calc lsh MPLS1 1; calc or MPLS1 0; calc lsh MPLS1 8; calc or MPLS1 225;
+	set val MPLS2 16; calc lsh MPLS2 3; calc or MPLS2 0; calc lsh MPLS2 1; calc or MPLS2 1; calc lsh MPLS2 8; calc or MPLS2 225;" | tr -d '\n\t'
 }
 NS_MAC=02:00:00:00:00:aa; ND_MAC=02:00:00:00:00:bb
 rz encap-mpls     "match ip; encap-mpls label 16 bos 1"

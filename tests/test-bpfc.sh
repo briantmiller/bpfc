@@ -203,6 +203,20 @@ ip netns exec RX ./bpfc $COPTS -i rx0 -d ingress -p 100 'match gre-key 100; deca
 #sleep 0.5s
 ip netns exec HOST1 ping -c 3 2.2.2.2 &>/dev/null && test_pass Redirect-neigh || test_fail Redirect-neigh
 
+# set bytes %VAR writes a variable in network order, as get bytes reads it:
+# copying the IP header through 2-, 4- and 8-byte variables leaves it as it
+# was (byte-reversed, the checksum fails and the pings with it). A number
+# set in a variable lands high byte first: the marker 0x1234 at 14 is
+# checked byte by byte on the way in.
+ip netns exec TX ./bpfc $COPTS -i tx0 -c
+ip netns exec RX ./bpfc $COPTS -i rx0 -c
+check Set-bytes-var-install ip netns exec TX ./bpfc $COPTS -i tx0 -d egress -p 100 'match ip; decl A 8; decl B 4; decl C 2; get bytes 14 8 A; get bytes 22 4 B; get bytes 26 2 C; set bytes 14 8 %A; set bytes 22 4 %B; set bytes 26 2 %C; get bytes 30 8 A; set bytes 30 8 %A; continue'
+timeout 4 ip netns exec TX ping -c 3 -i 0.2 -W 1 2.2.2.2 &>/dev/null && test_pass Set-bytes-var-copy || test_fail Set-bytes-var-copy
+ip netns exec TX ./bpfc $COPTS -i tx0 -c
+check Set-bytes-var-order-install ip netns exec TX ./bpfc $COPTS -i tx0 -d egress -p 100 'match ip; add-l2-bytes 4; decl M 4; set val M 0x12345678; set bytes 14 4 %M; continue'
+check Set-bytes-var-order-check ip netns exec RX ./bpfc $COPTS -i rx0 -d ingress -p 100 'get bytes 14 1 B0; get bytes 17 1 B3; match val B0 eq 0x12; match val B3 eq 0x78; del-l2-bytes 4'
+timeout 4 ip netns exec TX ping -c 3 -i 0.2 -W 1 2.2.2.2 &>/dev/null && test_pass Set-bytes-var-order || test_fail Set-bytes-var-order
+
 ip netns exec TX ./bpfc $COPTS -i tx0 -c
 ip netns exec TX ./bpfc $COPTS -i host1 -c
 ip netns exec RX ./bpfc $COPTS -i rx0 -c

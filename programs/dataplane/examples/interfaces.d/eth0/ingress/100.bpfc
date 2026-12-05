@@ -834,7 +834,6 @@ if TY eq 4;
           set val V 3;
           calc lsh V 61;
           calc or RW %V;
-          calc hton RW 64;
           set bytes 14 8 %RW;
           clone %IFX egress;
           calc-map add dptqzkrr7f_tx 13 1;

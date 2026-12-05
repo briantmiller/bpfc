@@ -117,7 +117,6 @@ define tcp-port-closed;
     get tcp-dst R_DPORT_$UNIQUE;
     get tcp-seq R_ACK_$UNIQUE;
     calc add R_ACK_$UNIQUE 1;
-    calc hton R_ACK_$UNIQUE 32;
     get l4-off R_L4_$UNIQUE;
 
     # Reverse L2, L3, and L4 addressing. IP-address setters also maintain

@@ -1122,7 +1122,7 @@ get bytes 22 1 TV; calc sub TV 1; set bytes 22 1 %TV;
 get bytes 24 2 CK; calc add CK 0x100;
 set val CY %CK; calc rsh CY 16;
 calc and CK 0xffff; calc add CK %CY;
-calc hton CK 16; set bytes 24 2 %CK;
+set bytes 24 2 %CK;
 if val %FWD eq 1;
   set dst-mac %FIB_DMAC; set src-mac %FIB_SMAC;
 end-if;

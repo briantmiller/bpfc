@@ -357,7 +357,7 @@ decl WT 8; decl T 8; decl X 8; decl S 8; decl KEY 8; decl L 8; decl R 8;
 
 # PUTW OFF V: the 8-byte variable V at frame offset OFF, network order.
 define PUTW OFF V;
-  set val WT %$V; calc hton WT 64; set bytes $OFF 8 %WT;
+  set val WT %$V; set bytes $OFF 8 %WT;
 end-define;
 # GETW OFF V: the 8-byte word at OFF into V (host order).
 define GETW OFF V;
@@ -713,7 +713,7 @@ when $LINK == mgre;
         add-head-bytes $OG;
         set bytes 0 1 0x45;
         set bytes 9 1 47;
-        calc hton D 32; set bytes 16 4 %D;
+set bytes 16 4 %D;
       end-if;
       continue;
     end-if;
@@ -758,7 +758,7 @@ when $LINK == mgre;
           if S eq 0; drop; end-if;
           ANSWER $OG;
           set bytes $(OG + 4) 2 0x4C44;
-          set val X %KEY; calc hton X 32; set bytes $(OG + 12) 4 %X;
+          set val X %KEY; set bytes $(OG + 12) 4 %X;
           set skb-priority $PRIO;
           clone $IFNAME egress;
           calc-map add CF_$P 13 1;
@@ -802,9 +802,9 @@ define ETH_PRE;
   set eth-proto 0x88B6;
 end-define;
 define ETH_POST;
-  calc hton A 64; set bytes 0 8 %A;
-  calc hton E 32; set bytes 8 4 %E;
-  calc hton F 16; set bytes 12 2 %F;
+set bytes 0 8 %A;
+set bytes 8 4 %E;
+set bytes 12 2 %F;
 end-define;
 # Point-to-point: IP ID 0x4C43, protocol 253.
 define P2P_PRE;
@@ -812,17 +812,17 @@ define P2P_PRE;
   set bytes 4 2 0x4C43; set bytes 9 1 253;
 end-define;
 define P2P_POST;
-  calc hton A 16; set bytes 4 2 %A; set bytes 9 1 %E;
+set bytes 4 2 %A; set bytes 9 1 %E;
 end-define;
 # mGRE: the inner IPv4 header gets ID 0x4C43, protocol 253, source = slot.
 define MGRE_PRE;
   RD $(OG + 4) 2 A; RD $(OG + 9) 1 E; RD $(OG + 12) 4 F;
   set bytes $(OG + 4) 2 0x4C43; set bytes $(OG + 9) 1 253;
-  set val T %R; calc hton T 32; set bytes $(OG + 12) 4 %T;
+  set val T %R; set bytes $(OG + 12) 4 %T;
 end-define;
 define MGRE_POST;
-  calc hton A 16; set bytes $(OG + 4) 2 %A; set bytes $(OG + 9) 1 %E;
-  calc hton F 32; set bytes $(OG + 12) 4 %F;
+  set bytes $(OG + 4) 2 %A; set bytes $(OG + 9) 1 %E;
+  set bytes $(OG + 12) 4 %F;
 end-define;
 # IP_HEADER BASE: IPv4, total length PO + 64, DF, TTL 64, protocol 253,
 # addresses 0.0.0.0 (a neighbor without linkcap drops it as a martian).

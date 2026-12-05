@@ -73,7 +73,7 @@ Fields support extraction (`get <field> <VAR>`), assignment (`set <field> <val |
 * **Offsets and lengths (IPv4, any IHL; `get` only):** `l4-off` (offset of the TCP/UDP/... header in the frame), `payload-off` (TCP: after the options, UDP: after 8 bytes), `payload-len` (from the IP total length, so Ethernet padding is not counted). Use them with variable offsets: `get bytes %OFF 4 V`.
 * **Flow key (`get` only):** `flow-key [reverse | symmetric]` - the same as `hash VAR 64 [reverse | symmetric] ip-src ip-dst ip-proto src-port dst-port` (below): a 64-bit hash of the IPv4 addresses, protocol and TCP/UDP/SCTP ports (never 0; 0 for non-IPv4; ports 0 for fragments). `reverse` is the key of the opposite direction, so a returning ACK finds its data flow's map entry; `symmetric` is the same key for both directions. (Its values changed when `hash` was added: maps keyed by it start new entries after an upgrade.)
 * **Any-protocol fields (`get`, `set` ports):** `src-port`, `dst-port` (TCP, UDP or SCTP; 0 for other protocols and fragments; `set` rewrites TCP or UDP with the checksum), `dscp`, `ecn` (`set` keeps the other bits of the TOS byte; names above), `ip-ttl`, `icmp-type`, `icmp-code`, `icmp-id` (`get` only; `icmp-id` for echo requests and replies), `l4-proto` (`get` only: the transport protocol, for IPv6 after the extension headers) and `frag-off` (`get` only: the fragment offset, 0 when the packet is not a later fragment).
-* **Generic:** `bytes <offset | %VAR> <length>` - with a variable offset the bytes are read with `bpf_skb_load_bytes` (0 if outside the packet) and written with `bpf_skb_store_bytes` (nothing written if outside).
+* **Generic:** `bytes <offset | %VAR> <length>` - with a variable offset the bytes are read with `bpf_skb_load_bytes` (0 if outside the packet) and written with `bpf_skb_store_bytes` (nothing written if outside). Lengths 1, 2, 4 and 8. Both directions use network byte order for the packet: `get bytes` gives the number the bytes spell (high byte first), and `set bytes` writes a number that way, from a constant or a variable alike, so a value read with `get bytes` goes back unchanged (`get bytes 26 4 A; set bytes 30 4 %A` copies four bytes). No `calc hton` before `set bytes`. (Before this, `set bytes` wrote a variable in host byte order, so programs turned it around with `calc hton` first; take those `calc hton`s out.)
 
 ## Context Metadata (`__sk_buff`)
 * `len` - Packet length (`u32`).
@@ -98,7 +98,7 @@ Performs mathematically-safe eBPF operations on standard 32/64-bit variables.
 * Operators: `add`, `sub`, `mul`, `div`, `or`, `and`, `lsh`, `rsh`, `mod`, `xor`
 * `calc not <VAR>` - Unary bitwise inversion.
 * `calc bswap <VAR> <bits>` - Flips byte order (16, 32, or 64 bits).
-* `calc hton <VAR> [bits]` / `calc ntoh <VAR> [bits]` - Host/network byte order. `get bytes` returns host order; `set bytes` with a variable writes it as stored, so convert first.
+* `calc hton <VAR> [bits]` / `calc ntoh <VAR> [bits]` - Host/network byte order. `get bytes` reads a number (host order) and `set bytes` writes one in network order, a variable as well as a constant, so `get bytes A N V; set bytes B N %V` copies the bytes as they are; `hton` is for map keys and values, not for `set bytes`.
 
 ## eBPF Maps (State Tracking)
 Allows persistent data storage across packets and network interfaces.

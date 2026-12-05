@@ -3908,6 +3908,12 @@ void compile_set_raw_bytes(int offset, int size, const char *val_str) {
         else if (size == 2) emit(BPF_LDX_MEM(BPF_H, BPF_REG_1, BPF_REG_10, v_off));
         else if (size == 4) emit(BPF_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_10, v_off));
         else emit(BPF_LDX_MEM(BPF_DW, BPF_REG_1, BPF_REG_10, v_off));
+#if defined(HOST_LITTLE_ENDIAN)
+        /* a variable holds a number (host order, as "get bytes" leaves
+         * it): it goes into the packet in network order, the high byte
+         * first, so "get bytes A N V; set bytes B N %V" copies the bytes */
+        if (size > 1) emit(((struct bpf_insn){.code=BPF_END|BPF_ALU|BPF_TO_BE, .dst_reg=BPF_REG_1, .imm=size*8}));
+#endif
         
         if (size == 1) emit(BPF_STX_MEM(BPF_B, BPF_REG_10, BPF_REG_1, -8));
         else if (size == 2) emit(BPF_STX_MEM(BPF_H, BPF_REG_10, BPF_REG_1, -8));
@@ -5692,15 +5698,12 @@ void compile_set_raw_bytes_var(const char *offvar, int size, const char *val_str
     if (size != 1 && size != 2 && size != 4 && size != 8) {
         fprintf(stderr, "Error: set bytes length must be 1, 2, 4, or 8.\n"); exit(1);
     }
-    if (val_str[0] == '%') {
-        /* as with constant offsets: a variable is written as stored */
-        emit_load_operand(BPF_REG_1, val_str);
-    } else {
-        emit_load_operand(BPF_REG_1, val_str);
+    /* as with constant offsets: a number, variable or not, goes into the
+     * packet in network order */
+    emit_load_operand(BPF_REG_1, val_str);
 #if defined(HOST_LITTLE_ENDIAN)
-        if (size > 1) emit(((struct bpf_insn){.code=BPF_END|BPF_ALU|BPF_TO_BE, .dst_reg=BPF_REG_1, .imm=size*8}));
+    if (size > 1) emit(((struct bpf_insn){.code=BPF_END|BPF_ALU|BPF_TO_BE, .dst_reg=BPF_REG_1, .imm=size*8}));
 #endif
-    }
     emit_store_r1(PS_BYTES, size);
     emit_load_operand(BPF_REG_2, offvar);
     emit(BPF_MOV64_REG(BPF_REG_1, BPF_REG_6));

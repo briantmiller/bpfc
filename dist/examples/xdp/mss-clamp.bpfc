@@ -15,7 +15,7 @@ match tcp; match tcp-flags SYN;
     if K eq 1; calc add O 1; next-repeat; end-if;               # NOP
     if K eq 2;                                                  # MSS: kind 2, length 4
       calc add O 2; get bytes %O 2 M;
-      if M gt $MSS; set val M $MSS; calc hton M 16; set bytes %O 2 %M; set val CH 1; end-if;
+      if M gt $MSS; set val M $MSS; set bytes %O 2 %M; set val CH 1; end-if;
       break-repeat;
     end-if;
     calc add O 1; get bytes %O 1 L; calc add O %L; calc sub O 1;   # other option: skip its length
