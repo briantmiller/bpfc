@@ -60,6 +60,7 @@ package_bpfc-programs() {
 	arch=(any)
 	depends=("bpfc=$pkgver-$pkgrel" bash gawk coreutils)
 	backup=(@PROGRAMS_BACKUP@)
+	install=bpfc-programs.install
 	cd "$pkgbase-$pkgver"
 	# Everything under programs/, whatever it holds (see the Makefile).
 	make install-programs DESTDIR="$pkgdir" "${_make_vars[@]}"

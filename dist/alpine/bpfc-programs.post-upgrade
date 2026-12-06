@@ -1,0 +1,6 @@
+#!/bin/sh
+# Upgrade: programs written by an older bpfc-linkcap-gen are regenerated
+# with the same settings and their neighbor maps deleted (MAC keys changed
+# form), then bpfcd reloads them.
+/usr/sbin/bpfc-linkcap-gen --upgrade || :
+exit 0

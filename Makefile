@@ -248,7 +248,8 @@ endif
 apk: $(TARBALL)
 	rm -rf $(APKTOP) && mkdir -p $(APKTOP)/src $(APKTOP)/packages
 	sed -e 's/@VERSION@/$(VERSION)/g' dist/alpine/APKBUILD.in > $(APKTOP)/src/APKBUILD
-	cp $(TARBALL) dist/alpine/bpfcd.initd dist/alpine/bpfcd.confd dist/alpine/bpfc.pre-install $(APKTOP)/src/
+	cp $(TARBALL) dist/alpine/bpfcd.initd dist/alpine/bpfcd.confd dist/alpine/bpfc.pre-install \
+		dist/alpine/bpfc-programs.post-upgrade $(APKTOP)/src/
 	cd $(APKTOP)/src && printf 'sha512sums="\n%s\n"\n' "$$(sha512sum $(TARBALL) bpfcd.initd bpfcd.confd)" >> APKBUILD
 	@if command -v abuild >/dev/null; then \
 		cd $(APKTOP)/src && env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL BPFC_STATIC=$(APK_STATIC) REPODEST=$(APKTOP)/packages abuild -r; \
@@ -276,7 +277,7 @@ ARCH_STATIC ?= 0
 MAKEPKG_OPTS ?=
 arch: $(TARBALL)
 	rm -rf $(ARCHTOP) && mkdir -p $(ARCHTOP)
-	cp $(TARBALL) $(ARCHTOP)/
+	cp $(TARBALL) dist/arch/bpfc-programs.install $(ARCHTOP)/
 	backup=$$(for f in programs/*/include/*.bpfc; do [ -f "$$f" ] && printf "'etc/bpfc/include/%s' " "$${f##*/}"; done); \
 	sed -e 's/@VERSION@/$(VERSION)/g' -e "s|@PROGRAMS_BACKUP@|$${backup% }|" \
 	    -e "s/@SHA256@/'$$(sha256sum $(TARBALL) | cut -d' ' -f1)'/" dist/arch/PKGBUILD.in > $(ARCHTOP)/PKGBUILD

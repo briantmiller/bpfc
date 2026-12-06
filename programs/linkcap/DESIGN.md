@@ -183,6 +183,23 @@ by the programs), `baseline-window` (CF 2, programs), `delay-threshold`
 (CF 1), `capacity-window` (CF 3) and `overhead` (CF 4), used by the status
 script.
 
+An Ethernet key is the neighbor's MAC as a 48-bit number, the first byte
+highest (02:66:77:88:99:aa is 0x0266778899aa; bit 40 is the group bit), as
+bpfc holds MAC variables. It is also report word 1, which no receiver reads.
+
+## Upgrading
+
+The header's `version` is the generator's. Version 1 programs were written
+when bpfc held a MAC variable as its 6 packet bytes (a byte-reversed number):
+their group-bit test is wrong under the new bpfc, and their NB/NK keys are in
+the old form. `bpfc-linkcap-gen --upgrade`, which the bpfc-programs package
+runs on upgrade, finds every older program (in /etc/bpfc/interfaces.d and
+/etc/bpfc/netns/*/interfaces.d), regenerates it from its header with the same
+settings, deletes all its maps (CF too: it counts the slots handed out, which
+are never reused) and makes bpfcd reload. Runtime settings found in CF become
+the regenerated program's settings. Neighbors are learned again from the next
+packets; the samples start again.
+
 ## Profiles
 
 `default` (250 ms reports, 60 s baseline, 10 ms threshold, 15 s window),

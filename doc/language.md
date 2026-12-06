@@ -27,8 +27,8 @@ Variables (`%NAME` when read) live on the 512-byte eBPF stack. A variable holds 
 A `match` (or `if`) opens a block, and `end-match` (or `end-if`) closes it. Commands inside run only when the condition holds; blocks nest. When the program reaches its end, the packet goes on to the next filter, as if by `continue`.
 
 ## Variables
-* `decl <VAR> <size>` - Create a new variable of `<size>` bytes (1, 2, 4, 8 or 16). A 16-byte variable holds an IPv6 address (its packet bytes), for `get`, `set` and `match` of `ip6-src`/`ip6-dst`.
-* `set val <VAR> <%VAR | int>` - Set variable to integer value or value from another variable
+* `decl <VAR> <size>` - Create a new variable of `<size>` bytes (1, 2, 4, 6, 8 or 16). 6 is a MAC: a 48-bit number in an 8-byte slot, 6 bytes wide for [slices](#parts-of-a-variable). A 16-byte variable holds an IPv6 address (its packet bytes), for `get`, `set` and `match` of `ip6-src`/`ip6-dst`.
+* `set val <VAR> <%VAR | int | MAC>` - Set a variable to a number, a MAC (`set val GW 02:00:00:00:00:01`, as a number like `get src-mac` stores it) or another variable's value. Either side can be a byte slice: `set val B %A[1:3]`, `set val A[0:2] 0xffff` ([Parts of a variable](#parts-of-a-variable)).
 * `free <VAR>` - Free `VAR` from the stack, making space available for later variables.
 
 ### Variables and byte order
@@ -51,14 +51,35 @@ And how the packet gets it back:
 |---|---|
 | `set <field> <n \| %V>` | the number, in network order (`set tcp-dst %P` with P = 443 writes `01 bb`) |
 | `set bytes <off> <len> <n \| %V>` | the number, high byte first: `get bytes 26 4 A; set bytes 30 4 %A` copies four bytes as they are |
-| `match <field> <n \| %V>`, `match val`, `if` | numbers, so `get tcp-dst P; if P eq 443` and `match tcp-dst %P` agree |
+| `match <field> <n \| %V>`, `match val`, `if` | numbers, so `get tcp-dst P; if P eq 443` and `match tcp-dst %P` agree; `if M eq 02:00:00:00:00:01` compares a MAC |
 | `set map`, `pack`/`hash` keys, `count` | 64-bit numbers, the same ones `bpfc -r`/`-w`/`-K`/`-H` show and take |
 
 **Sizes.** `get` creates a variable of the field's size when it does not exist yet. A variable declared wider than the field holds the same number (`decl P 4; get tcp-dst P` gives 443, not 443 << 16); one narrower than the field is an error. `set <field>` writes the field's width of the number. `set val` and `calc` wrap at the variable's size, like C integers (`decl B 1; set val B 300` holds 44), and comparisons are unsigned.
 
-**The exceptions hold bytes, not numbers:**
-* A **16-byte variable** holds an IPv6 address as its 16 packet bytes, for `get`/`set`/`match` of `ip6-src`/`ip6-dst`. It is not a number: don't use it with `calc`, `set val` or comparisons.
-* A **MAC** (`get src-mac`/`dst-mac`/`arp-sha`/`arp-tha`, `%FIB_SMAC`, `%FIB_DMAC`) is its 6 packet bytes in an 8-byte variable, for `set` of a MAC field and `push-eth`. Printed or compared as a number it reads byte-reversed (`get src-mac` of 02:66:77:88:99:aa holds 0xaa9988776602), so don't build it with `set val` or compare it with `if`. `pack K src-mac` gives the MAC as a 48-bit number (0x0266778899aa) when you need one in a key.
+**MACs are numbers too.** `get src-mac`/`dst-mac`/`arp-sha`/`arp-tha`, `%FIB_SMAC` and `%FIB_DMAC` hold the MAC as a 48-bit number, the first byte highest: 02:66:77:88:99:aa is 0x0266778899aa, the same as `pack K src-mac` and as `get bytes 6 8 X; calc rsh X 16`. `set`, `match` and `push-eth` take such a variable, `set val` and `if` take MAC literals, and `calc rsh M 40; calc and M 1` is the group (multicast) bit. A variable `get` creates for a MAC is 6 bytes wide for slices (`%M[0:3]` is the OUI); one declared `decl M 8` keeps its 8. (Before this, a MAC variable held the 6 packet bytes, which read as a byte-reversed number: 0xaa9988776602.)
+
+**The exception holds bytes, not a number:** a **16-byte variable** holds an IPv6 address as its 16 packet bytes, for `get`/`set`/`match` of `ip6-src`/`ip6-dst`. Don't use it with `calc` or comparisons; take [slices](#parts-of-a-variable) of it with `set val` (`%S[0:8]` is the /64 prefix as a number).
+
+### Parts of a variable
+`set val` reads and writes byte slices: `%VAR[a:b]` is bytes `a` to `b-1` of `VAR`, counted from the highest byte of its declared size (the first byte on the wire), like Python. `[i]` is one byte, a missing bound is the start or the end, and negative indexes count from the end (`-1` the last byte). Every index is checked when compiling.
+
+| For `get ip-src A` with 10.1.2.3 (A is 4 bytes) | gives |
+|---|---|
+| `set val B %A[0]` | 0x0a |
+| `set val B %A[1:3]` | 0x0102 |
+| `set val B %A[-1]` | 0x03 |
+| `set val B %A[-2:]` | 0x0203 |
+| `set val A[1:2] 0xff` | A = 0x0aff0203 (the other bytes stay) |
+| `set val A[1:2] %D[3:4]` | byte 1 of A from byte 3 of D |
+
+* A slice read is a number, right-aligned: the destination must be at least as wide (`decl B 2; set val B %A[1:3]`).
+* A slice written keeps the other bytes; the source must fit: a constant within the slice, another slice of the same length, or a variable no wider than the slice (`%X[-2:]` takes part of a wider one).
+* The same variable can be on both sides (`set val A[0:2] %A[1:3]`): the source is read first.
+* Indexes go by the declared size, not the value: after `decl P 8; get tcp-dst P`, `%P[0:2]` is 0 and `%P[-2:]` is the port. Negative indexes take the low bytes whatever the size.
+* A MAC variable (`get src-mac M`, `decl M 6`) is 6 bytes wide: `%M[0:3]` is the OUI, `%M[-3:]` the device part.
+* A 16-byte variable is its 16 address bytes: `%S[0:8]` is the /64 prefix, `%S[-8:]` the interface ID, and `set val S[8:16] %T[8:16]` copies 8 bytes between addresses (up to 16 between two 16-byte variables).
+* Errors when compiling: an index outside the variable, an empty slice (`[2:2]`), more than 8 bytes into a number, slices of different lengths, a value that does not fit, and a variable as an index (`%A[%I:2]`; use `$(...)`).
+* Only `set val` takes slices: elsewhere, copy the bytes into a variable first (`set val B %A[0:2]; if B eq 0x0a01`).
 
 **No byte-order conversion.** `calc hton` and `calc ntoh` were removed and are compile errors: every command above already converts, so a leftover `hton` would swap a value twice. `calc bswap <VAR> <bits>` is still there for data that really is byte-reversed (a little-endian field in a payload, say).
 
@@ -176,7 +197,7 @@ A key picks a map entry: per host, per flow, per conversation. [flow-tracking.md
 * `encap-mpls label <label> bos <0|1>` / `decap-mpls` - `decap-mpls` removes one label (and a pseudowire control word when one follows) and sets the EtherType to 0x86DD when IPv6 follows, 0x0800 otherwise.
 * `push-vlan <vid> [pcp]` / `pop-vlan`
 * `push-qinq <outer_vid> <inner_vid> [o_pcp] [i_pcp]`
-* `push-eth <d_mac|%VAR> <s_mac|%VAR>` / `pop-eth` - `push-eth` puts a new Ethernet header in front of the frame; a MAC can come from an 8-byte variable (`get src-mac S; get dst-mac D; push-eth %S %D`). `pop-eth` removes the outer Ethernet header, leaving the inner one (IP packets).
+* `push-eth <d_mac|%VAR> <s_mac|%VAR>` / `pop-eth` - `push-eth` puts a new Ethernet header in front of the frame; a MAC can come from a MAC variable (`get src-mac S; get dst-mac D; push-eth %S %D`, or `set val S 02:00:00:00:00:01`). `pop-eth` removes the outer Ethernet header, leaving the inner one (IP packets).
 
 ## Structural Manipulation & Checksums
 * `add-bytes <offset> <len>` / `del-bytes <offset> <len>` - Insert or delete `<len>` bytes at `<offset>`, shifting the rest of the packet. `del-bytes` uses a buffer map when one can be created and falls back to an unrolled loop otherwise.

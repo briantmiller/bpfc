@@ -266,25 +266,6 @@ function mpls_in()  {
 LABEL=$1
 IFACE=$2
 echo "
-        match mpls;
-        match mpls-label $LABEL;
-        get bytes 18 8 DMAC;
-        get bytes 24 8 SMAC;
-        get bytes 30 2 ETHP;
-        calc bswap %DMAC;
-        calc bswap %SMAC;
-        calc bswap %ETHP;
-	del-l2-bytes 18;
-        set src-mac %SMAC;
-        set dst-mac %DMAC;
-        set eth-proto %ETHP;
-        redirect $IFACE egress" | tr -d '\n' | tr -d '\t'
-}
-
-function mpls_in()  {
-LABEL=$1
-IFACE=$2
-echo "
 	match mpls;
 	match mpls-label $LABEL;
 	del-bytes 0 18;

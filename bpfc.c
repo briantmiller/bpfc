@@ -209,6 +209,8 @@ int map_is_array(int fd);
 int process_cmd_list(char *instr, const char *dir);
 void emit_drop_if_r0_error(void);
 static void emit_load_operand(int reg, const char *arg);
+static int valid_mac(const char *s);
+uint64_t mac_number(const char *m);
 
 /* --- Map Tracking (Symbol Table) --- */
 #define MAX_MAPS 16
@@ -257,6 +259,7 @@ struct { char name[32];
     int size;
     int slot;      /* stack bytes it occupies: 8, or 16 for a 16-byte (IPv6) value */
     int free;
+    int width;     /* bytes a slice [a:b] counts, when not size: 6 for a MAC (an 8-byte slot holding a 48-bit number) */
     } vars[MAX_VARS];
 int num_vars = 0;
 int next_var_offset = VAR_TOP;   /* bottom of the variables (and of any scratch in use) */
@@ -800,8 +803,16 @@ void define_var_at_offset(const char *name, int size, int stack_off) {
 }
 #endif
 
+static void no_slice_here(const char *name) {
+    if (strchr(name, '[')) {
+        fprintf(stderr, "Error: '%s': byte slices ([a:b]) are only supported in set val; copy the bytes into a variable first (set val V %%%s)\n", name, name);
+        exit(1);
+    }
+}
+
 int get_var_offset(const char *name) {
     if (name[0] == '%') name++;
+    no_slice_here(name);
     for (int i = 0; i < num_vars; i++)
         if (!vars[i].free && strcmp(vars[i].name, name) == 0)
                         return vars[i].stack_off;
@@ -816,6 +827,29 @@ int get_var_size(const char *name) {
                         return vars[i].size;
     return 4;
 } 
+
+/* the bytes a slice counts: the size, or 6 for a MAC variable */
+int get_var_width(const char *name) {
+    if (name[0] == '%') name++;
+    for (int i = 0; i < num_vars; i++)
+        if (!vars[i].free && strcmp(vars[i].name, name) == 0)
+            return vars[i].width ? vars[i].width : vars[i].size;
+    return 4;
+}
+
+int allocate_var(const char *name, int size);
+/* A MAC variable: an 8-byte slot holding the MAC as a 48-bit number, 6 bytes
+ * wide for slices. One declared before (decl M 8) keeps its size. */
+int allocate_mac_var(const char *name) {
+    int existed = 0;
+    for (int i = 0; i < num_vars; i++)
+        if (!vars[i].free && strcmp(vars[i].name, name) == 0) existed = 1;
+    int off = allocate_var(name, 8);
+    if (!existed)
+        for (int i = 0; i < num_vars; i++)
+            if (!vars[i].free && strcmp(vars[i].name, name) == 0) vars[i].width = 6;
+    return off;
+}
 
 
 /* Overflowing these tables used to drop jumps silently, leaving them
@@ -851,6 +885,10 @@ void add_safety_jump(void) {
  * If the variable already exists, returns its existing offset without altering size.
  */
 int allocate_var(const char *name, int size) {
+    if (strchr(name, '[')) {
+        fprintf(stderr, "Error: '%s': byte slices ([a:b]) are only supported in set val\n", name);
+        exit(1);
+    }
     // 1. Already declared (and not freed): keep its slot and size
     for (int i = 0; i < num_vars; i++) {
         if (!vars[i].free && strcmp(vars[i].name, name) == 0)
@@ -875,6 +913,7 @@ int allocate_var(const char *name, int size) {
             memset(vars[i].name, 0, sizeof(vars[i].name));
             strncpy(vars[i].name, name, 31);
             vars[i].size = size;
+            vars[i].width = 0;
             for (int b = 0; b < vars[i].slot; b += 8)
                 emit(BPF_ST_MEM(BPF_DW, BPF_REG_10, vars[i].stack_off + b, 0));
             return vars[i].stack_off;
@@ -895,6 +934,7 @@ int allocate_var(const char *name, int size) {
     vars[num_vars].size = size;
     vars[num_vars].slot = slot;
     vars[num_vars].free = 0;
+    vars[num_vars].width = 0;
     for (int b = 0; b < slot; b += 8)
         emit(BPF_ST_MEM(BPF_DW, BPF_REG_10, next_var_offset + b, 0));
     return vars[num_vars++].stack_off = next_var_offset;
@@ -966,6 +1006,33 @@ uint64_t parse_mac(const char *m) {
     uint64_t r=0;
     memcpy(&r, a, 6);
     return r;
+}
+
+/* A MAC as a number: 02:66:77:88:99:aa is 0x0266778899aa, the first byte
+ * highest, the same as pack src-mac. */
+uint64_t mac_number(const char *m) {
+    unsigned a[6] = {0};
+    sscanf(m, "%x:%x:%x:%x:%x:%x", &a[0], &a[1], &a[2], &a[3], &a[4], &a[5]);
+    uint64_t r = 0;
+    for (int i = 0; i < 6; i++) r = r << 8 | (a[i] & 0xff);
+    return r;
+}
+
+/* MAC variables hold the MAC as a 48-bit number. In memory (packet, fib
+ * struct, scratch) it is 6 bytes, first byte first. These turn a register
+ * loaded from those bytes (as a little-endian u64; bytes 6 and 7 may be
+ * anything) into the number, and back. */
+static void emit_mac_mem_to_num(int reg) {
+#if defined(HOST_LITTLE_ENDIAN)
+    emit(((struct bpf_insn){.code = BPF_END | BPF_ALU | BPF_TO_BE, .dst_reg = reg, .imm = 64}));
+#endif
+    emit(BPF_ALU64_IMM(BPF_RSH, reg, 16));
+}
+static void emit_mac_num_to_mem(int reg) {
+    emit(BPF_ALU64_IMM(BPF_LSH, reg, 16));
+#if defined(HOST_LITTLE_ENDIAN)
+    emit(((struct bpf_insn){.code = BPF_END | BPF_ALU | BPF_TO_BE, .dst_reg = reg, .imm = 64}));
+#endif
 }
 
 unsigned int get_ifindex(const char *n) {
@@ -1305,6 +1372,11 @@ void compile_debug_log(const char *msg) {
  * Emits bytecode to initialize a variable to zero.
  */
 void compile_decl_var(const char *name, int size) {
+    if (size == 6) {                 /* a MAC: 48-bit number in an 8-byte slot */
+        int v_off = allocate_mac_var(name);
+        emit(BPF_ST_MEM(BPF_DW, BPF_REG_10, v_off, 0));
+        return;
+    }
     int v_off = allocate_var(name, size);
     
     // Zero the allocated stack memory to prevent leaking kernel garbage
@@ -1314,7 +1386,7 @@ void compile_decl_var(const char *name, int size) {
     else if (size == 8) emit(BPF_ST_MEM(BPF_DW, BPF_REG_10, v_off, 0));
     else if (size == 16) { emit(BPF_ST_MEM(BPF_DW, BPF_REG_10, v_off, 0)); emit(BPF_ST_MEM(BPF_DW, BPF_REG_10, v_off + 8, 0)); }
     else {
-        fprintf(stderr, "Error: decl size must be 1, 2, 4, 8 or 16.\n");
+        fprintf(stderr, "Error: decl size must be 1, 2, 4, 6 (a MAC), 8 or 16.\n");
         exit(1);
     }
 }
@@ -1465,8 +1537,8 @@ void compile_fib_lookup(int flags, const char *dst_ip_arg, const char *src_ip_ar
     */
 
     int res_off  = allocate_var("FIB_RESULT", 4);
-    int smac_off = allocate_var("FIB_SMAC",8);
-    int dmac_off = allocate_var("FIB_DMAC",8);
+    int smac_off = allocate_mac_var("FIB_SMAC");
+    int dmac_off = allocate_mac_var("FIB_DMAC");
     int dst_off  = allocate_var("FIB_IP_DST",4);
     int idx_off  = allocate_var("FIB_IFINDEX",4);
 
@@ -1648,6 +1720,13 @@ void compile_fib_lookup(int flags, const char *dst_ip_arg, const char *src_ip_ar
         emit(BPF_LDX_MEM(BPF_H, BPF_REG_1, BPF_REG_10, base + bpf_fib_dmac_off+i));
 	emit(BPF_STX_MEM(BPF_H, BPF_REG_10, BPF_REG_1, dmac_off+i));
     }
+    /* as numbers, like get src-mac */
+    emit(BPF_LDX_MEM(BPF_DW, BPF_REG_1, BPF_REG_10, smac_off));
+    emit_mac_mem_to_num(BPF_REG_1);
+    emit(BPF_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_1, smac_off));
+    emit(BPF_LDX_MEM(BPF_DW, BPF_REG_1, BPF_REG_10, dmac_off));
+    emit_mac_mem_to_num(BPF_REG_1);
+    emit(BPF_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_1, dmac_off));
 
     //Populate FIB_IP_DST, in host order like the other IPv4 variables
     emit(BPF_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_10, base + bpf_fib_dst_off));
@@ -1910,7 +1989,7 @@ static void emit_gre_key_r2_or_nomatch(void) {
 }
 
 void compile_get_field(int base_offset, int extract_size, const char *var) {
-    int v_off = allocate_var(var, extract_size==6?8:extract_size); 
+    int v_off = extract_size == 6 ? allocate_mac_var(var) : allocate_var(var, extract_size);
     int v_sz = get_var_size(var); 
     /* L4OFF: 0 into VAR when the packet is not IPv4 (like get tcp-seq) */
     int l4 = is_l4off(base_offset);
@@ -1978,10 +2057,15 @@ void compile_get_field(int base_offset, int extract_size, const char *var) {
     /* the field's own width decides the swap: a 2-byte port read into a
      * 4- or 8-byte variable is still the port (it used to be swapped at the
      * variable's width, giving port << 16) */
+    if (extract_size == 6 && v_sz < 8) {
+        fprintf(stderr, "Error: get: %s is %d bytes; a MAC needs a 6- or 8-byte variable\n", var, v_sz);
+        exit(1);
+    }
     if (extract_size != 6 && v_sz < extract_size) {
         fprintf(stderr, "Error: get: %s is %d bytes, the field %d\n", var, v_sz, extract_size);
         exit(1);
     }
+    if (extract_size == 6) emit_mac_mem_to_num(BPF_REG_1);
     #if defined(HOST_LITTLE_ENDIAN)
     if (extract_size > 1 && extract_size != 6)
         emit(((struct bpf_insn){.code=BPF_END|BPF_ALU|BPF_TO_BE, .dst_reg=BPF_REG_1, .imm=8 * extract_size}));
@@ -2310,6 +2394,26 @@ void compile_match_outer_tag(uint32_t tpid) {
 }
 
 void compile_match_mac(int off, const char *m) {
+    if (m[0] == '%') {
+        /* the packet's MAC as a number against the variable (this used to
+         * parse "%VAR" as a MAC, i.e. compare with 00:00:00:00:00:00) */
+        start_match_block();
+        emit(BPF_ST_MEM(BPF_DW, BPF_REG_10, -8, 0));
+        emit(BPF_MOV64_REG(BPF_REG_1, BPF_REG_6));
+        emit(BPF_MOV64_IMM(BPF_REG_2, pkt_off(off)));
+        emit(BPF_MOV64_REG(BPF_REG_3, BPF_REG_10));
+        emit(BPF_ALU64_IMM(BPF_ADD, BPF_REG_3, -8));
+        emit(BPF_MOV64_IMM(BPF_REG_4, 6));
+        emit(BPF_CALL_FUNC(BPF_FUNC_skb_load_bytes));
+        add_block_jump();
+        emit(((struct bpf_insn){.code = BPF_JMP | BPF_JNE | BPF_K, .dst_reg = BPF_REG_0, .imm = 0}));
+        emit(BPF_LDX_MEM(BPF_DW, BPF_REG_1, BPF_REG_10, -8));
+        emit_mac_mem_to_num(BPF_REG_1);
+        emit_load_operand(BPF_REG_2, m);
+        add_block_jump();
+        emit(((struct bpf_insn){.code = BPF_JMP | BPF_JNE | BPF_X, .dst_reg = BPF_REG_1, .src_reg = BPF_REG_2}));
+        return;
+    }
     uint64_t v = parse_mac(m);
     start_match_block();
     compile_match_core(off, 4, (uint32_t)(v & 0xFFFFFFFF), 0xFFFFFFFF, NULL);
@@ -2488,6 +2592,13 @@ void compile_get_gre_proto(const char *var) {
  * Syntax: match val %VAR <op> <val | %VAR2>
  * Operators: lt, gt, le, ge, eq, ne
  */
+/* a number as text, for emit_load_operand */
+static const char *static_hex(uint64_t v) {
+    static char b[24];
+    snprintf(b, sizeof(b), "0x%llx", (unsigned long long)v);
+    return b;
+}
+
 void compile_match_var(const char *var1_name, const char *op, const char *var2_or_val) {
     // Start a new logical block (will contain 1 jump)
     start_match_block();
@@ -2552,11 +2663,25 @@ void compile_match_var(const char *var1_name, const char *op, const char *var2_o
         add_block_jump();
         emit(((struct bpf_insn){.code = jmp_class | jmp_opcode | BPF_X, .dst_reg = BPF_REG_1, .src_reg = BPF_REG_2, .off = 0, .imm = 0}));
     } else {
-        unsigned long imm = strtoul(var2_or_val, NULL, 0);
-        
-        // R1 vs Immediate comparison
-        add_block_jump();
-        emit(((struct bpf_insn){.code = jmp_class | jmp_opcode | BPF_K, .dst_reg = BPF_REG_1, .src_reg = 0, .off = 0, .imm = imm}));
+        /* a number, or a MAC (as a number, like get src-mac stores it) */
+        uint64_t imm = valid_mac(var2_or_val) ? mac_number(var2_or_val) : strtoull(var2_or_val, NULL, 0);
+        int is_neg = var2_or_val[0] == '-';
+        if (v1_sz <= 4 && !is_neg && imm > 0xFFFFFFFFULL) {
+            fprintf(stderr, "Error: %s is %d bytes; %s does not fit\n", var1_name, v1_sz, var2_or_val);
+            exit(1);
+        }
+        if (jmp_class == BPF_JMP && (int64_t)imm != (int64_t)(int32_t)(uint32_t)imm) {
+            /* An immediate is 32 bits, sign-extended: an 8-byte variable
+             * compared with 0x80000000 or more (a MAC, say) needs the
+             * constant in a register (it used to be truncated, so
+             * "if V eq 0x123456789" never matched). */
+            emit_load_operand(BPF_REG_2, var2_or_val[0] == '-' ? var2_or_val : (static_hex(imm)));
+            add_block_jump();
+            emit(((struct bpf_insn){.code = jmp_class | jmp_opcode | BPF_X, .dst_reg = BPF_REG_1, .src_reg = BPF_REG_2}));
+        } else {
+            add_block_jump();
+            emit(((struct bpf_insn){.code = jmp_class | jmp_opcode | BPF_K, .dst_reg = BPF_REG_1, .src_reg = 0, .off = 0, .imm = (int32_t)(uint32_t)imm}));
+        }
     }
 }
 
@@ -2628,11 +2753,10 @@ void compile_set_field(int base_offset, int size, uint32_t net_val, const char *
 void compile_set_mac(int offset, const char *mac_str) {
     offset = pkt_off(offset);
     if (mac_str[0] == '%') {
-        int v_off = get_var_offset(mac_str);
-        emit(BPF_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_10, v_off));
-        emit(BPF_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, -8));
-        emit(BPF_LDX_MEM(BPF_H, BPF_REG_1, BPF_REG_10, v_off + 4));
-        emit(BPF_STX_MEM(BPF_H, BPF_REG_10, BPF_REG_1, -4));
+        /* the variable holds the MAC as a number */
+        emit_load_operand(BPF_REG_1, mac_str);
+        emit_mac_num_to_mem(BPF_REG_1);
+        emit(BPF_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_1, -8));
     } else {
         uint64_t m = parse_mac(mac_str);
         emit(BPF_ST_MEM(BPF_W, BPF_REG_10, -8, (uint32_t)(m & 0xFFFFFFFF)));
@@ -2765,10 +2889,11 @@ void compile_push_eth(const char *dst, const char *src) {
     // --- DESTINATION MAC (Bytes 0-5) ---
     // Safely aligned reads (v_off and v_off + 4) mapping to safely aligned writes (base + 0, base + 4)
     if (dst[0] == '%') {
-        int v_off = get_var_offset(dst);
-        emit(BPF_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_10, v_off));
+        /* the variable holds the MAC as a number: bytes 0-3, then 4-5 */
+        emit_load_operand(BPF_REG_1, dst);
+        emit_mac_num_to_mem(BPF_REG_1);
         emit(BPF_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, scratch_base + 0));
-        emit(BPF_LDX_MEM(BPF_H, BPF_REG_1, BPF_REG_10, v_off + 4));
+        emit(BPF_ALU64_IMM(BPF_RSH, BPF_REG_1, 32));
         emit(BPF_STX_MEM(BPF_H, BPF_REG_10, BPF_REG_1, scratch_base + 4));
     } else {
         uint64_t m = parse_mac(dst);
@@ -2778,27 +2903,12 @@ void compile_push_eth(const char *dst, const char *src) {
     
     // --- SOURCE MAC (Bytes 6-11) ---
     if (src[0] == '%') {
-        int v_off = get_var_offset(src);
-        
-        // Step A: Load the first 4 bytes of the Source MAC Variable (v_off) into R1
-        emit(BPF_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_10, v_off));
-        
-        // Write the lower 2 bytes of R1 to scratch_base + 6 (aligned to 2)
+        /* the variable holds the MAC as a number: bytes 0-1 at +6, 2-5 at +8 */
+        emit_load_operand(BPF_REG_1, src);
+        emit_mac_num_to_mem(BPF_REG_1);
         emit(BPF_STX_MEM(BPF_H, BPF_REG_10, BPF_REG_1, scratch_base + 6));
-        
-        // Shift R1 right by 16 bits to expose the upper 2 bytes
-        emit(((struct bpf_insn){.code=BPF_ALU64|BPF_RSH|BPF_K, .dst_reg=BPF_REG_1, .imm=16}));
-        
-        // Step B: Load the remaining 2 bytes of the Source MAC Variable (v_off + 4) into R2
-        emit(BPF_LDX_MEM(BPF_H, BPF_REG_2, BPF_REG_10, v_off + 4));
-        
-        // Shift R2 left by 16 bits, then OR it with R1 to complete the 4-byte chunk
-        emit(((struct bpf_insn){.code=BPF_ALU64|BPF_LSH|BPF_K, .dst_reg=BPF_REG_2, .imm=16}));
-        emit(((struct bpf_insn){.code=BPF_ALU64|BPF_OR|BPF_X, .dst_reg=BPF_REG_1, .src_reg=BPF_REG_2}));
-        
-        // Write the assembled 4-byte chunk to scratch_base + 8 (aligned to 4)
+        emit(BPF_ALU64_IMM(BPF_RSH, BPF_REG_1, 16));
         emit(BPF_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, scratch_base + 8));
-
     } else {
         uint64_t m = parse_mac(src);
         emit(BPF_ST_MEM(BPF_H, BPF_REG_10, scratch_base + 6, (uint32_t)(m & 0xFFFF))); 
@@ -3954,7 +4064,7 @@ void compile_set_raw_bytes(int offset, int size, const char *val_str) {
  * Emits bytecode to explicitly set a variable to a specific value or copy another variable.
  * Syntax: set val <VAR_NAME> <val | %SRC_VAR>
  */
-void compile_set_var(const char *dst_var, const char *src_val) {
+static void compile_set_var_whole(const char *dst_var, const char *src_val) {
     int d_off = get_var_offset(dst_var);
     int d_sz = get_var_size(dst_var);
 
@@ -3974,8 +4084,8 @@ void compile_set_var(const char *dst_var, const char *src_val) {
         else if (d_sz == 4) emit(BPF_STX_MEM(BPF_W, BPF_REG_10, BPF_REG_1, d_off));
         else emit(BPF_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_1, d_off));
     } else {
-        // Immediate value assignment
-        uint64_t imm = strtoull(src_val, NULL, 0);
+        // Immediate value assignment: a number, or a MAC as a number
+        uint64_t imm = valid_mac(src_val) ? mac_number(src_val) : strtoull(src_val, NULL, 0);
 
         // Store immediate into destination variable
         // (Note: BPF_ST_MEM is strictly limited to 32-bit immediate writes.
@@ -3999,6 +4109,193 @@ void compile_set_var(const char *dst_var, const char *src_val) {
             else if (d_sz == 2) emit(BPF_ST_MEM(BPF_H, BPF_REG_10, d_off, (uint32_t)imm));
             else emit(BPF_ST_MEM(BPF_W, BPF_REG_10, d_off, (uint32_t)imm));
         }
+    }
+}
+
+/* ------------------------------------------------------------------------
+ * set val with byte slices: set val DST[a:b] %SRC[c:d]
+ *
+ * A slice names bytes of a variable, byte 0 the highest of its declared size
+ * (the first on the wire), the end excluded, like Python: [0:2] the first
+ * two bytes, [i] one byte, [:2], [-2:] (negative = from the end). Every index
+ * is checked when compiling. The value read is a number (right-aligned);
+ * writing into a slice keeps the other bytes. 16-byte (IPv6) variables are
+ * their 16 address bytes, so a slice of one is those bytes. Up to 8 bytes,
+ * or up to 16 between two 16-byte variables.
+ * ---------------------------------------------------------------------- */
+struct vslice { char name[64]; int has; int a, b; int size, width, off; };
+
+static void slice_err(const char *tok, const char *why) {
+    fprintf(stderr, "Error: set val: '%s': %s\n", tok, why);
+    exit(1);
+}
+
+/* index text: an optional '-' and digits (or 0x hex) */
+static int slice_index(const char *tok, const char *p, const char *e, long *out) {
+    char buf[32];
+    if (e - p <= 0 || e - p >= (long)sizeof(buf)) return 0;
+    memcpy(buf, p, e - p); buf[e - p] = 0;
+    if (buf[0] == '%' || buf[0] == '$') slice_err(tok, "slice indexes must be numbers (use $(...) for arithmetic)");
+    char *end;
+    errno = 0;
+    long v = strtol(buf, &end, 0);
+    if (errno || *end) slice_err(tok, "bad slice index");
+    *out = v;
+    return 1;
+}
+
+/* NAME or NAME[a:b] (a leading % is skipped); the variable must exist */
+static void parse_vslice(const char *tok, struct vslice *sl) {
+    const char *t = tok[0] == '%' ? tok + 1 : tok;
+    const char *br = strchr(t, '[');
+    memset(sl, 0, sizeof(*sl));
+    size_t n = br ? (size_t)(br - t) : strlen(t);
+    if (n == 0 || n >= sizeof(sl->name)) slice_err(tok, "bad variable name");
+    memcpy(sl->name, t, n);
+    sl->off = get_var_offset(sl->name);
+    sl->size = get_var_size(sl->name);
+    sl->width = get_var_width(sl->name);
+    if (!br) return;
+    const char *close = strchr(br, ']');
+    if (!close || close[1]) slice_err(tok, "write NAME[a:b], NAME[i], NAME[:b] or NAME[a:]");
+    const char *colon = memchr(br, ':', close - br);
+    long N = sl->width, a, b;
+    if (!colon) {
+        if (!slice_index(tok, br + 1, close, &a)) slice_err(tok, "empty slice index");
+        if (a < -N || a >= N) slice_err(tok, "index outside the variable");
+        if (a < 0) a += N;
+        b = a + 1;
+    } else {
+        if (!slice_index(tok, br + 1, colon, &a)) a = 0;
+        else { if (a < -N || a > N) slice_err(tok, "start outside the variable"); if (a < 0) a += N; }
+        if (!slice_index(tok, colon + 1, close, &b)) b = N;
+        else { if (b < -N || b > N) slice_err(tok, "end outside the variable"); if (b < 0) b += N; }
+        if (a >= b) slice_err(tok, "empty slice (the start must come before the end)");
+    }
+    sl->has = 1; sl->a = (int)a; sl->b = (int)b;
+}
+
+static void emit_imm64(int reg, uint64_t v) {
+    if ((int64_t)v == (int64_t)(int32_t)(uint32_t)v && (int64_t)v >= 0) { emit(BPF_MOV64_IMM(reg, (int32_t)v)); return; }
+    emit(((struct bpf_insn){.code = BPF_LD | BPF_DW | BPF_IMM, .dst_reg = reg, .imm = (int)(uint32_t)v}));
+    emit(((struct bpf_insn){.code = 0, .imm = (int)(uint32_t)(v >> 32)}));
+}
+
+static void emit_ld_var(int reg, int off, int size) {
+    if (size == 1) emit(BPF_LDX_MEM(BPF_B, reg, BPF_REG_10, off));
+    else if (size == 2) emit(BPF_LDX_MEM(BPF_H, reg, BPF_REG_10, off));
+    else if (size == 4) emit(BPF_LDX_MEM(BPF_W, reg, BPF_REG_10, off));
+    else emit(BPF_LDX_MEM(BPF_DW, reg, BPF_REG_10, off));
+}
+static void emit_st_var(int reg, int off, int size) {
+    if (size == 1) emit(BPF_STX_MEM(BPF_B, BPF_REG_10, reg, off));
+    else if (size == 2) emit(BPF_STX_MEM(BPF_H, BPF_REG_10, reg, off));
+    else if (size == 4) emit(BPF_STX_MEM(BPF_W, BPF_REG_10, reg, off));
+    else emit(BPF_STX_MEM(BPF_DW, BPF_REG_10, reg, off));
+}
+
+/* bytes [a, b) of a variable (b - a <= 8) as a number into R1; R2 scratch */
+static void emit_read_slice(const struct vslice *sl, int a, int b) {
+    int L = b - a;
+    if (sl->size == 16) {                      /* address bytes, in order */
+        emit(BPF_MOV64_IMM(BPF_REG_1, 0));
+        for (int i = a; i < b; i++) {
+            emit(BPF_ALU64_IMM(BPF_LSH, BPF_REG_1, 8));
+            emit(BPF_LDX_MEM(BPF_B, BPF_REG_2, BPF_REG_10, sl->off + i));
+            emit(BPF_ALU64_REG(BPF_OR, BPF_REG_1, BPF_REG_2));
+        }
+        return;
+    }
+    emit_ld_var(BPF_REG_1, sl->off, sl->size);
+    int sh = 8 * (sl->width - b);
+    if (sh) emit(BPF_ALU64_IMM(BPF_RSH, BPF_REG_1, sh));
+    if (L < 8 && a > 0) {
+        emit_imm64(BPF_REG_2, (1ULL << (8 * L)) - 1);
+        emit(BPF_ALU64_REG(BPF_AND, BPF_REG_1, BPF_REG_2));
+    }
+}
+
+/* R1 (a number that fits in b - a bytes) into bytes [a, b) of a variable,
+ * keeping the other bytes; R2, R3 scratch */
+static void emit_write_slice(const struct vslice *sl, int a, int b) {
+    int L = b - a;
+    if (sl->size == 16) {
+        for (int i = b - 1; i >= a; i--) {
+            emit(BPF_STX_MEM(BPF_B, BPF_REG_10, BPF_REG_1, sl->off + i));
+            if (i > a) emit(BPF_ALU64_IMM(BPF_RSH, BPF_REG_1, 8));
+        }
+        return;
+    }
+    if (L == sl->size) { emit_st_var(BPF_REG_1, sl->off, sl->size); return; }
+    int sh = 8 * (sl->width - b);
+    uint64_t mask = ((1ULL << (8 * L)) - 1) << sh;
+    emit_ld_var(BPF_REG_3, sl->off, sl->size);
+    emit_imm64(BPF_REG_2, ~mask);
+    emit(BPF_ALU64_REG(BPF_AND, BPF_REG_3, BPF_REG_2));
+    if (sh) emit(BPF_ALU64_IMM(BPF_LSH, BPF_REG_1, sh));
+    emit(BPF_ALU64_REG(BPF_OR, BPF_REG_3, BPF_REG_1));
+    emit_st_var(BPF_REG_3, sl->off, sl->size);
+}
+
+void compile_set_var(const char *dst_var, const char *src_val) {
+    int dslice = strchr(dst_var, '[') != NULL;
+    int sslice = src_val[0] == '%' && strchr(src_val, '[') != NULL;
+    if (!dslice && !sslice) { compile_set_var_whole(dst_var, src_val); return; }
+    if (dst_var[0] == '%') slice_err(dst_var, "the destination is written without %");
+
+    struct vslice d, sv;
+    parse_vslice(dst_var, &d);
+    /* a whole 16-byte variable is its 16 bytes */
+    if (!d.has) { d.a = 0; d.b = d.width; }
+    int dlen = d.b - d.a;
+
+    if (src_val[0] != '%') {
+        /* a constant (number or MAC) into a slice */
+        int neg = src_val[0] == '-';
+        uint64_t v;
+        if (valid_mac(src_val)) v = mac_number(src_val);
+        else {
+            char *end; errno = 0;
+            v = strtoull(src_val, &end, 0);
+            if (errno || *end || end == src_val) slice_err(src_val, "not a number or MAC");
+        }
+        if (neg || (dlen < 8 && v >> (8 * dlen)))
+            slice_err(src_val, dlen == 1 ? "does not fit in the 1-byte slice" : "does not fit in the slice");
+        emit_imm64(BPF_REG_1, v);
+        emit_write_slice(&d, d.a, d.b);
+        return;
+    }
+
+    parse_vslice(src_val, &sv);
+    if (!sv.has) { sv.a = 0; sv.b = sv.width; }
+    int slen = sv.b - sv.a;
+    if (sv.has && d.has && slen != dlen) slice_err(src_val, "the two slices must be the same length");
+    if (!d.has && slen > dlen) slice_err(dst_var, "the destination is smaller than the slice");
+    if (!sv.has && slen > dlen) slice_err(src_val, "the variable is wider than the slice (take part of it with [..])");
+
+    if (slen > 8) {
+        /* more than 8 bytes: 16-byte variables on both sides, byte by byte,
+         * in the order that is safe when they are the same variable */
+        if (sv.size != 16 || d.size != 16 || slen != dlen)
+            slice_err(src_val, "more than 8 bytes: only between two 16-byte variables");
+        int fwd = !(d.off + d.a > sv.off + sv.a);
+        for (int k = 0; k < slen; k++) {
+            int i = fwd ? k : slen - 1 - k;
+            emit(BPF_LDX_MEM(BPF_B, BPF_REG_1, BPF_REG_10, sv.off + sv.a + i));
+            emit(BPF_STX_MEM(BPF_B, BPF_REG_10, BPF_REG_1, d.off + d.a + i));
+        }
+        return;
+    }
+    emit_read_slice(&sv, sv.a, sv.b);           /* the whole source first: safe on the same variable */
+    if (!d.has && d.size != 16) {               /* a whole destination: zero-extended */
+        emit_st_var(BPF_REG_1, d.off, d.size);
+        return;
+    }
+    /* a narrower value into a wider 16-byte destination: right-aligned */
+    emit_write_slice(&d, d.b - (slen < dlen && !d.has ? slen : dlen), d.b);
+    if (!d.has && slen < dlen) {                /* zero the bytes in front */
+        emit(BPF_MOV64_IMM(BPF_REG_1, 0));
+        for (int i = d.a; i < d.b - slen; i++) emit(BPF_STX_MEM(BPF_B, BPF_REG_10, BPF_REG_1, d.off + i));
     }
 }
 
@@ -7166,11 +7463,12 @@ void help(const char *arg0) {
         "-v"			,"verbose output",
     };
     char *cmds[] = {
-	"decl <VAR> <1|2|4|8|16>"		,"declare variable VAR of specified length (16: an IPv6 address)",
+	"decl <VAR> <1|2|4|6|8|16>"		,"declare variable VAR of specified length (6: a MAC, 16: an IPv6 address)",
 	"free <VAR>"				,"free var from stack - make space available",
 	"set <field> <INT|0x00|%VAR>"		,"set specified field to integer, hex value or value stored in variable VAR",
+	"set val <VAR>[a:b] <n|MAC|%VAR[a:b]>"	,"set a variable, or bytes a..b-1 of it (byte 0 highest, -1 the last), from a number, a MAC or (bytes of) a variable",
 	"get <field> <VAR>"			,"get specified field and store into VAR",
-	"if <VAR> <op> <VAL|%VAR>"		,"conditional branch; operators: lt gt le ge eq ne",
+	"if <VAR> <op> <VAL|MAC|%VAR>"		,"conditional branch; operators: lt gt le ge eq ne (unsigned)",
 	"else"					,"begin false branch of the current if block",
 	"end-if"				,"close the current if or if/else block",
 	"match <field> <INT|0x00|%VAR>"		,"conditional, check if field equals value or variable, if so continue execution",
@@ -10428,6 +10726,10 @@ static int process_cmd_1(char *cmd, const char *dir) {
             else if (strcmp(f,"ip-len")==0) { start_match_block(); compile_match_core(16,2,htons(atoi(val)),0xFFFFFFFF,mv); }
             else if (strcmp(f,"ip-src")==0) { start_match_block(); uint32_t ip,mk; parse_ip_cidr(val,&ip,&mk); compile_match_core(26,4,ip,mk,mv); }
             else if (strcmp(f,"ip-dst")==0) { start_match_block(); uint32_t ip,mk; parse_ip_cidr(val,&ip,&mk); compile_match_core(30,4,ip,mk,mv); }
+            /* %VAR: the port as get stored it (this used to parse "%VAR" as
+             * port 0) */
+            else if ((strcmp(f,"tcp-src")==0 || strcmp(f,"udp-src")==0) && mv) { start_match_block(); compile_match_core(L4OFF(0),2,0,0xFFFFFFFF,mv); }
+            else if ((strcmp(f,"tcp-dst")==0 || strcmp(f,"udp-dst")==0) && mv) { start_match_block(); compile_match_core(L4OFF(2),2,0,0xFFFFFFFF,mv); }
             else if (strcmp(f,"tcp-src")==0 || strcmp(f,"udp-src")==0) { uint16_t mn,mx; parse_port_range(val,&mn,&mx); compile_match_port_range(L4OFF(0),mn,mx); }
             else if (strcmp(f,"tcp-dst")==0 || strcmp(f,"udp-dst")==0) { uint16_t mn,mx; parse_port_range(val,&mn,&mx); compile_match_port_range(L4OFF(2),mn,mx); }
             else if (strcmp(f,"gre-key")==0) compile_match_gre_key((uint32_t)atoi(val), mv);

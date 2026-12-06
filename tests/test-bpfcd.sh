@@ -226,6 +226,14 @@ check "bpfcctl show --bytecode disassembles"   eval '$BPFCCTL -s $T/run show $A/
 check "adopted program keeps its name"         eval 'grep -q "iface=$A dir=ingress prio=10 .* name=Drop%20TCP " $T/run/state'
 printf 'match tcp; drop\n' > "$CFG/$A/ingress/10.bpfc"; reload
 check "name removed from the file is cleared"  eval '! grep -q "name=Drop%20TCP" $T/run/state'
+# After an upgrade (the state names another version) nothing is adopted: the
+# same file may compile to different code with the new bpfc.
+ID10=$(prog_at $A ingress 10)
+stop_daemon
+sed -i 's/\(^daemon .*version=\)[^ ]*/\10.0-old/' $T/run/state
+start_daemon
+check "upgraded: programs replaced, not adopted"  eventually eval '[ -n "$(prog_at $A ingress 10)" ] && ! same_id $A ingress 10 "$ID10"'
+check "upgraded: says why"                     eventually eval 'grep -q "0.0-old -> .*replacing every program" $T/log'
 stop_daemon
 write_conf reinstall yes
 start_daemon

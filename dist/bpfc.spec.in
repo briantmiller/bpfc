@@ -153,6 +153,14 @@ fi
 %{_sbindir}/bpfcd-entrypoint
 %{_docdir}/%{name}-container/
 
+%post programs
+# Upgrade: programs written by an older bpfc-linkcap-gen are regenerated
+# with the same settings and their neighbor maps deleted (MAC keys changed
+# form), then bpfcd reloads them.
+if [ $1 -ge 2 ]; then
+    %{_sbindir}/bpfc-linkcap-gen --upgrade || :
+fi
+
 # programs.files, written by `make install-programs`: each program's tools
 # in sbin, its /etc/bpfc/<name>/profiles.d and its include files in
 # /etc/bpfc/include, whatever programs/ holds.

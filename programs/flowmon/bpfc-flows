@@ -410,8 +410,8 @@ build_rows() {
     fi
     for x in ismac idmac esmac edmac; do
       v=${!x}
-      if (( v )); then printf -v "$x" '%02x:%02x:%02x:%02x:%02x:%02x' $((v & 255)) $(((v >> 8) & 255)) \
-        $(((v >> 16) & 255)) $(((v >> 24) & 255)) $(((v >> 32) & 255)) $(((v >> 40) & 255))
+      if (( v )); then printf -v "$x" '%02x:%02x:%02x:%02x:%02x:%02x' $(((v >> 40) & 255)) $(((v >> 32) & 255)) \
+        $(((v >> 24) & 255)) $(((v >> 16) & 255)) $(((v >> 8) & 255)) $((v & 255))
       else printf -v "$x" ''; fi
     done
     (( iif )) || iifn=; (( iin )) || iinn=; (( eif )) || eifn=; (( ein )) || einn=

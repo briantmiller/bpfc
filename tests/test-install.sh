@@ -99,6 +99,15 @@ make -s -C "$T/src" install-programs DESTDIR="$T/new-alt" PREFIX=/opt/bpfc >/dev
 check "new program: told where DATADIR put its files" \
 	grep -qx 'PROFILES=/opt/bpfc/share/bpfc/zz-new/profiles' "$T/new-alt/opt/bpfc/sbin/bpfc-zz-new"
 
+# Upgrading bpfc-programs regenerates linkcap programs written by an older
+# generator and deletes their neighbor maps (MAC keys changed form), in every
+# package format.
+for f in dist/bpfc.spec.in debian/bpfc-programs.postinst dist/alpine/bpfc-programs.post-upgrade \
+         dist/arch/bpfc-programs.install dist/openwrt/bpfc/Makefile; do
+	check "upgrade hook runs bpfc-linkcap-gen --upgrade: $f" grep -q 'bpfc-linkcap-gen --upgrade' "$f"
+done
+check "the Alpine and Arch hooks are wired in" eval \
+	'grep -q "programs.post-upgrade" dist/alpine/APKBUILD.in && grep -q "install=bpfc-programs.install" dist/arch/PKGBUILD.in && grep -q "dist/arch/bpfc-programs.install" Makefile && grep -q "dist/alpine/bpfc-programs.post-upgrade" Makefile'
 check "REST program directories /var/lib/bpfc/interfaces.d and netns" eval \
 	'test -d "$R/var/lib/bpfc/interfaces.d" && test -d "$R/var/lib/bpfc/netns"'
 check "sysusers.d declares the bpfc group" grep -q '^g bpfc' "$R/usr/lib/sysusers.d/bpfc.conf"

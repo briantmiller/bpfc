@@ -157,9 +157,9 @@ age() {        # milliseconds -> "0.4 s" / "12 s" / "5 min" / "2 h"
     else printf "%d h" $((m / 3600000)); fi
 }
 ip4() { echo "$(( ($1 >> 24) & 255 )).$(( ($1 >> 16) & 255 )).$(( ($1 >> 8) & 255 )).$(( $1 & 255 ))"; }
-mac() {        # MAC stored as the 6 packet bytes in a little-endian u64
+mac() {        # the MAC as a 48-bit number, first byte highest
     local v=$1 i out=""
-    for i in 0 1 2 3 4 5; do out+=$(printf "%02x" $(((v >> (8 * i)) & 255))); [ $i -lt 5 ] && out+=":"; done
+    for i in 0 1 2 3 4 5; do out+=$(printf "%02x" $(((v >> (8 * (5 - i))) & 255))); [ $i -lt 5 ] && out+=":"; done
     echo "$out"
 }
 

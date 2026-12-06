@@ -196,9 +196,9 @@ for IF in "${IFLIST[@]}"; do
     "$AWK" -v ifname="$IF" -v link="$LINK" -v now="$NOW" -v defs="$DEFS" -v fmt="$FMT" \
                -v cmd="$CMD" -v first="$FIRST" '
 function hex(s) { return strtonum(s) }
-function mac(k,   i, b, o) {           # the key keeps the MAC in frame order, first byte lowest
+function mac(k,   i, b, o) {           # the key is the MAC as a 48-bit number, first byte highest
     o = ""
-    for (i = 0; i < 6; i++) { b = int(k / 2^(8*i)) % 256; o = o (i ? ":" : "") sprintf("%02x", b) }
+    for (i = 0; i < 6; i++) { b = int(k / 2^(8*(5-i))) % 256; o = o (i ? ":" : "") sprintf("%02x", b) }
     return o
 }
 function ip4(k) { return sprintf("%d.%d.%d.%d", int(k/16777216)%256, int(k/65536)%256, int(k/256)%256, k%256) }

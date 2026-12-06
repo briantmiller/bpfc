@@ -13,7 +13,9 @@
 # Both ends must run it. See DESIGN.md.
 
 set -e
-VERSION=1
+# 2: MAC keys are 48-bit numbers (bpfc changed how MAC variables are held);
+#    version-1 programs and their neighbor maps must be replaced (--upgrade)
+VERSION=2
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
 PROFILE_DIRS=(/etc/bpfc/linkcap/profiles.d /usr/share/bpfc/linkcap/profiles "$SELF_DIR/profiles")
 SAVE_DIR=/etc/bpfc/linkcap/profiles.d
@@ -70,6 +72,10 @@ Writes <outdir>/<interface>/{ingress,egress}/<priority>.bpfc for each interface.
       --map-prefix         print each interface's map suffix and exit
       --setup-hints        print the offload settings and qdisc notes
       --remove-maps        delete the pinned maps (remove the programs first)
+      --upgrade            regenerate every program written by an older version
+                           (default namespace and /etc/bpfc/netns/*), delete
+                           its neighbor maps and make bpfcd reload; the package
+                           upgrade runs it
   -m, --map-dir DIR        pinned maps, for --remove-maps (default /sys/fs/bpf)
   -n, --netns NAME         for network namespace NAME: run inside it, with its
                            program and map directories as defaults
@@ -213,6 +219,7 @@ while [ $# -gt 0 ]; do
     --map-prefix)   ACTION=prefix; shift ;;
     --setup-hints)  ACTION=hints; shift ;;
     --remove-maps)  ACTION=remove; shift ;;
+    --upgrade)      ACTION=upgrade; shift ;;
     -m|--map-dir)   need "$@"; MAP_DIR=$2; shift 2 ;;
     -n|--netns)     shift 2 ;;   # handled above
     -h|--help)      usage; exit 0 ;;
@@ -246,6 +253,72 @@ if [ "$ACTION" = save ]; then
     echo "saved $f"; exit 0
 fi
 
+# ---------------------------------------------------------------- upgrade
+# Programs from an older version are regenerated from their header line with
+# the same settings, and all their maps are deleted: version 1 kept MAC keys
+# in another form, and CF counts the slots handed out (never reused), so it
+# goes too. Runtime settings in CF (bpfc-linkcap-status set) become the
+# regenerated program's settings, so nothing changes for the shaper.
+# BPFC_ETC and BPFC_BPFFS move /etc/bpfc and /sys/fs/bpf (tests); BPFC is bpfc.
+conf_map_dir() { [ -f "$1" ] || return 0; awk -F= '/^[[:space:]]*map_dir[[:space:]]*=/ { v = $2; gsub(/^[[:space:]]+|[[:space:]]+$/, "", v); print v; exit }' "$1"; }
+MAPS=(NB NK TX RX ST RG CF)
+upgrade_tree() {   # upgrade_tree CONFIG_DIR MAP_DIR [NETNS]: 0 if nothing was regenerated
+    local cdir=$1 mdir=$2 ns=$3 f line ver iface prefix link ghl key done_keys=" " args m n=0
+    for f in "$cdir"/*/ingress/*.bpfc "$cdir"/*/egress/*.bpfc; do
+        [ -f "$f" ] || continue
+        IFS= read -r line < "$f" || continue
+        [[ "$line" =~ ^"# linkcap: version="([0-9]+)" " ]] || continue
+        ver=${BASH_REMATCH[1]}
+        [ "$ver" -lt "$VERSION" ] || continue
+        hv() { [[ " $line " =~ " $1="([^ ]*)" " ]] && echo "${BASH_REMATCH[1]}"; }
+        iface=$(hv iface); prefix=$(hv prefix); link=$(hv link); ghl=$(hv gre_hlen)
+        key="$iface/$prefix"
+        [[ "$done_keys" == *" $key "* ]] && continue
+        done_keys+="$key "
+        args=(-i "$iface" -o "$cdir" -P "$prefix" --link "$link"
+              --interval "$(hv interval)" --baseline-window "$(hv baseline_window)"
+              --delay-threshold "$(hv delay_threshold)" --capacity-window "$(hv capacity_window)"
+              --overhead "$(hv overhead)" --neighbors "$(hv neighbors)"
+              --report-priority "$(hv report_priority)"
+              --ingress-priority "$(hv ingress_prio)" --egress-priority "$(hv egress_prio)")
+        [ "$link" = mgre ] && args+=(--gre-hlen "$ghl")
+        local kept="" ck cv
+        if [ -e "$mdir/CF_$prefix" ]; then
+            while read -r ck cv; do
+                case $ck in
+                0) args+=(--interval "$((cv / 1000))us"); kept+=" interval" ;;
+                1) args+=(--delay-threshold "$((cv / 1000))us"); kept+=" delay-threshold" ;;
+                2) args+=(--baseline-window "$((cv / 1000))us"); kept+=" baseline-window" ;;
+                3) args+=(--capacity-window "$((cv / 1000))us"); kept+=" capacity-window" ;;
+                4) args+=(--overhead "$((cv - 1))"); kept+=" overhead" ;;
+                esac
+            done < <("${BPFC:-bpfc}" -m "$mdir" -r "CF_$prefix" 2>/dev/null |
+                     awk '/Key:/ { k = strtonum($2 == "Key:" ? $3 : $2); v = strtonum($NF); if (k <= 4 && v) print k, v }')
+        fi
+        "$0" "${args[@]}" >/dev/null || { warn "$f: could not regenerate (version $ver)"; continue; }
+        for m in "${MAPS[@]}"; do rm -f "$mdir/${m}_$prefix"; done
+        echo "upgraded ${ns:+$ns: }$iface (linkcap version $ver -> $VERSION; its maps in $mdir deleted${kept:+; runtime settings kept:$kept})"
+        n=$((n + 1))
+    done
+    [ $n -gt 0 ]
+}
+if [ "$ACTION" = upgrade ]; then
+    ETC=${BPFC_ETC:-/etc/bpfc}; FS=${BPFC_BPFFS:-/sys/fs/bpf}
+    md=$(conf_map_dir "$ETC/bpfc.conf"); [ -n "$md" ] || md=$FS
+    if upgrade_tree "$ETC/interfaces.d" "$md"; then
+        command -v bpfcctl >/dev/null && bpfcctl reload --no-wait >/dev/null 2>&1 || :
+    fi
+    for d in "$ETC"/netns/*/; do
+        [ -d "$d" ] || continue
+        ns=$(basename "$d")
+        md=$(conf_map_dir "$d/bpfc.conf"); [ -n "$md" ] || md=$FS/netns/$ns
+        if upgrade_tree "$d/interfaces.d" "$md" "$ns"; then
+            command -v bpfcctl >/dev/null && bpfcctl -n "$ns" reload --no-wait >/dev/null 2>&1 || :
+        fi
+    done
+    exit 0
+fi
+
 [ ${#IFACES[@]} -gt 0 ] || { usage >&2; die "no interface (-i)"; }
 for IF in "${IFACES[@]}"; do valid_ifname "$IF" || die "not a valid interface name: $IF"; done
 [ -z "$PREFIX_ARG" ] || [ ${#IFACES[@]} -eq 1 ] || die "--prefix works with one interface"
@@ -260,7 +333,6 @@ map_id() {
     echo "lc$out"
 }
 prefix_of() { [ -n "$PREFIX_ARG" ] && echo "$PREFIX_ARG" || map_id "$1"; }
-MAPS=(NB NK TX RX ST RG CF)
 
 if [ "$ACTION" = prefix ]; then
     for IF in "${IFACES[@]}"; do echo "$IF $(prefix_of "$IF")"; done; exit 0
@@ -568,8 +640,9 @@ when $LINK == eth;
     match ip6; RD 18 2 L; calc add L 40; end-match;
     if L eq 0; continue; end-if;
     get dst-mac KEY;
-    # the MAC is kept in frame order: its first byte is the low byte
-    set val T %KEY; calc and T 1;
+    # the MAC is a 48-bit number, its first byte highest: bit 40 is the
+    # group (multicast/broadcast) bit
+    set val T %KEY; calc rsh T 40; calc and T 1;
     if T eq 1; continue; end-if;
     SLOT;
     if S eq 0; continue; end-if;

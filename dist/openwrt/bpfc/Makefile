@@ -119,6 +119,16 @@ define Package/bpfc/install
 	$(INSTALL_DATA) ./files/bpfc.keep $(1)/lib/upgrade/keep.d/bpfc
 endef
 
+# Upgrade: programs written by an older bpfc-linkcap-gen are regenerated
+# with the same settings and their neighbor maps deleted (MAC keys changed
+# form), then bpfcd reloads them.
+# opkg has no separate upgrade hook; on a fresh install there is nothing to do.
+define Package/bpfc-programs/postinst
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || /usr/sbin/bpfc-linkcap-gen --upgrade || true
+exit 0
+endef
+
 define Package/bpfc-programs/install
 	$(MAKE) -C $(PKG_BUILD_DIR) install-programs DESTDIR=$(1) $(BPFC_MAKE_VARS)
 endef

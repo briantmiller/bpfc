@@ -11,7 +11,7 @@ license="GPL-3.0-or-later"
 makedepends="linux-headers"
 # The compile suite (tests/run-tests.sh) is bash and uses coreutils.
 checkdepends="bash coreutils"
-install="$pkgname.pre-install"
+install="$pkgname.pre-install $pkgname-programs.post-upgrade"
 subpackages="
 	$pkgname-doc
 	$pkgname-openrc

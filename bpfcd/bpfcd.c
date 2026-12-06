@@ -943,7 +943,9 @@ static void schedule_verify(void) {
  * adopted (not reinstalled) when the previous state says it was installed
  * from a file with the same hash and the kernel still has that exact program
  * at that priority. Slots from the old state whose files are gone are removed
- * if bpfcd's program is still attached.
+ * if bpfcd's program is still attached. After an upgrade (the previous run
+ * recorded another version) nothing is adopted: the same file can compile to
+ * different code with the new bpfc, so every program is replaced in place.
  */
 static void adopt_previous_state(void) {
     char path[PATH_MAX + 32];
@@ -958,6 +960,10 @@ static void adopt_previous_state(void) {
         free(old);
         return;
     }
+    int recompile = strcmp(old_di.version, BPFC_VERSION) != 0;
+    if (recompile)
+        logmsg(LOG_LVL_INFO, "bpfc %s -> %s: replacing every program instead of adopting it",
+               old_di.version[0] ? old_di.version : "(unknown)", BPFC_VERSION);
     int adopted = 0;
     for (int i = 0; i < n; i++) {
         struct slot *o = &old[i];
@@ -973,7 +979,7 @@ static void adopt_previous_state(void) {
         if (!present) continue;
 
         struct slot *s = slot_find(o->iface, o->dir, o->prio);
-        if (s && s->seen && !strcmp(s->sha256, o->sha256)) {
+        if (s && s->seen && !recompile && !strcmp(s->sha256, o->sha256)) {
             s->prog_id = o->prog_id;
             snprintf(s->tag, sizeof(s->tag), "%s", o->tag);
             s->insns = o->insns;
@@ -992,7 +998,7 @@ static void adopt_previous_state(void) {
             if (bpfc_delete(o) == 0)
                 logmsg(LOG_LVL_INFO, "%s %s prio %d: removed", o->iface, dir_name(o->dir), o->prio);
         } else if (s) {
-            /* Changed while stopped: an atomic replace takes care of it. */
+            /* Changed while stopped, or bpfc upgraded: an atomic replace takes care of it. */
             s->prog_id = o->prog_id;
             s->ifindex = ifindex;
         }

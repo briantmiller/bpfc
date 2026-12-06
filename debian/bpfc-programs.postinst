@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+
+#DEBHELPER#
+
+# Upgrade: programs written by an older bpfc-linkcap-gen are regenerated
+# with the same settings and their neighbor maps deleted (MAC keys changed
+# form), then bpfcd reloads them.
+if [ "$1" = configure ] && [ -n "$2" ]; then
+    /usr/sbin/bpfc-linkcap-gen --upgrade || :
+fi
+
+exit 0
