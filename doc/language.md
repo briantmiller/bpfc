@@ -58,7 +58,7 @@ And how the packet gets it back:
 
 **MACs are numbers too.** `get src-mac`/`dst-mac`/`arp-sha`/`arp-tha`, `%FIB_SMAC` and `%FIB_DMAC` hold the MAC as a 48-bit number, the first byte highest: 02:66:77:88:99:aa is 0x0266778899aa, the same as `pack K src-mac` and as `get bytes 6 8 X; calc rsh X 16`. `set`, `match` and `push-eth` take such a variable, `set val` and `if` take MAC literals, and `calc rsh M 40; calc and M 1` is the group (multicast) bit. A variable `get` creates for a MAC is 6 bytes wide for slices (`%M[0:3]` is the OUI); one declared `decl M 8` keeps its 8. (Before this, a MAC variable held the 6 packet bytes, which read as a byte-reversed number: 0xaa9988776602.)
 
-**The exception holds bytes, not a number:** a **16-byte variable** holds an IPv6 address as its 16 packet bytes, for `get`/`set`/`match` of `ip6-src`/`ip6-dst`. Don't use it with `calc` or comparisons; take [slices](#parts-of-a-variable) of it with `set val` (`%S[0:8]` is the /64 prefix as a number).
+**The exception holds bytes, not a number:** a **16-byte variable** holds an IPv6 address as its 16 packet bytes, for `get`/`set`/`match` of `ip6-src`/`ip6-dst` (a smaller variable is a compile error there). Don't use it with `calc` or comparisons; take [slices](#parts-of-a-variable) of it with `set val` (`%S[0:8]` is the /64 prefix as a number).
 
 ### Parts of a variable
 `set val` reads and writes byte slices: `%VAR[a:b]` is bytes `a` to `b-1` of `VAR`, counted from the highest byte of its declared size (the first byte on the wire), like Python. `[i]` is one byte, a missing bound is the start or the end, and negative indexes count from the end (`-1` the last byte). Every index is checked when compiling.

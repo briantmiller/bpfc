@@ -1991,6 +1991,13 @@ static void emit_gre_key_r2_or_nomatch(void) {
 void compile_get_field(int base_offset, int extract_size, const char *var) {
     int v_off = extract_size == 6 ? allocate_mac_var(var) : allocate_var(var, extract_size);
     int v_sz = get_var_size(var); 
+    /* An IPv6 address is 16 bytes: a smaller variable used to get all 16,
+     * overwriting the variable declared before it. */
+    if (extract_size == 16 && v_sz != 16) {
+        fprintf(stderr, "Error: get: %s is %d bytes; an IPv6 address needs a 16-byte variable (decl %s 16, or let get create it)\n",
+                var, v_sz, var);
+        exit(1);
+    }
     /* L4OFF: 0 into VAR when the packet is not IPv4 (like get tcp-seq) */
     int l4 = is_l4off(base_offset);
     jlist_t l4fail = {0};
@@ -2773,6 +2780,13 @@ void compile_set_mac(int offset, const char *mac_str) {
 }
 
 void compile_set_ipv6(int offset, const char *ip6_str, const char *var) {
+    if (var) get_var_offset(var);             /* undefined: says so */
+    if (var && get_var_size(var) != 16) {
+        /* it reads 16 bytes: from a smaller variable, the next ones too */
+        fprintf(stderr, "Error: set ip6-src/ip6-dst %s needs a 16-byte variable (get ip6-src/ip6-dst or decl %s 16)\n",
+                var, var + (var[0] == '%'));
+        exit(1);
+    }
     if (var) {
         int v_off = get_var_offset(var);
         for (int i = 0; i < 4; i++) {

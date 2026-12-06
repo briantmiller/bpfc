@@ -126,4 +126,8 @@ val VAL-slice-ip6-copy    'get ip6-src S; get ip6-dst D; set val S[8:16] %D[8:16
 val VAL-slice-ip6-move    'get ip6-src S; set val S[2:14] %S[0:12]; decl Q 8; set val Q %S[0:8]; set map VAL 0 %Q' $IP6 0 0x200120010db80000
 bytes VAL-slice-ip6-set   'get ip6-src S; set val S[-2:] 0xabcd; set ip6-dst %S' $IP6 38 20010db800000000000000000000abcd
 
+echo "IPv6 variables"
+val VAL-ip6-neighbor-kept 'decl W 4; set val W 7; decl S 16; get ip6-src S; set map VAL 0 %W' $IP6 0 7
+bytes VAL-ip6-copy        'get ip6-src S; set ip6-dst %S' $IP6 38 20010db8000000000000000000000001
+
 tests_exit

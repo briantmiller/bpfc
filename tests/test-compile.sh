@@ -165,6 +165,13 @@ bad CC-err-if-mac-narrow  "does not fit"                  "decl V 4; if V eq 02:
 bad CC-err-decl-7         "decl size must be 1, 2, 4, 6"  "decl V 7"
 bad CC-err-match-port-undecl "Undefined variable 'NOPE'"  "match tcp-dst %NOPE; drop; end-match"
 bad CC-err-match-mac-undecl  "Undefined variable 'NOPE'"  "match src-mac %NOPE; drop; end-match"
+# an IPv6 address is 16 bytes: a smaller variable used to take all 16 (get
+# overwrote the variable declared before it; set read past the variable)
+bad CC-err-get-ip6-small     "an IPv6 address needs a 16-byte variable" "decl W 4; decl V 2; get ip6-src V"
+bad CC-err-get-ip6-8         "an IPv6 address needs a 16-byte variable" "decl V 8; get ip6-dst V"
+bad CC-err-set-ip6-small     "needs a 16-byte variable"     "decl V 8; set ip6-src %V"
+bad CC-err-set-ip6-undecl    "Undefined variable 'NOPE'"    "set ip6-dst %NOPE"
+ok  CC-get-set-ip6-16        "decl V 16; get ip6-src V; set ip6-dst %V; get ip6-dst W; set ip6-src %W"
 
 # ---------------- terminals and control flow ----------------
 for c in drop continue accept reclassify "redirect lo" "redirect lo ingress" "redirect-neigh lo"; do
