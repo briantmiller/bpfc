@@ -121,7 +121,7 @@ sudo bpfc -m /sys/fs/bpf -w <map> <key> <value>
 | `-d <dir>` | Hook: `ingress` (default), `egress`, or `xdp` (see [TC and XDP hooks](#tc-and-xdp-hooks)). |
 | `-p <prio>` | TC filter priority (e.g. `1`). Programs on one hook run in priority order, lowest first. Running again with the same priority replaces the program atomically. |
 | `-m <dir>` | Directory for pinned eBPF maps (default `/sys/fs/bpf`, e.g. `/sys/fs/bpf/my_ns/`). Programs that use the same directory share maps by name. Needed for network namespaces. |
-| `-f <file>` | Read instructions from a file (`-` for stdin). `#` comments run to the end of the line. A file named `<x>.<type>` is translated by its [frontend](#frontends-cisco-ios-access-lists) first. |
+| `-f <file>` | Read instructions from a file (`-` for stdin). `#` and `//` comments run to the end of the line. A file named `<x>.<type>` is translated by its [frontend](#frontends-cisco-ios-access-lists) first. |
 | `-F <type>` | The file's type, whatever its name: `bpfc`, or a frontend's (`-F acl`). |
 | `-G <file>` | Write the bpfc that a frontend generated to `file`. |
 | `-T` | Check only: compile and have the kernel verify the program, then exit without attaching it or pinning maps. |
@@ -146,7 +146,7 @@ sudo bpfc -m /sys/fs/bpf -w <map> <key> <value>
 
 ### Language overview
 
-A program is a list of commands separated by semicolons. In a file you can also put one command per line, indent freely, and add `#` comments. This overview covers the commands you'll use most; [doc/language.md](doc/language.md) is the complete reference.
+A program is a list of commands, each ending with a semicolon. In a file you can spread them over lines (a newline does not replace the `;`), indent freely, and add `#` or `//` comments to the end of a line. A command with extra words is an error, so a forgotten `;` is reported with the file and line, not silently merged into the command before it. This overview covers the commands you'll use most; [doc/language.md](doc/language.md) is the complete reference.
 
 ```
 # Rewrite DNS queries from the guest network to our own resolver, and count them.

@@ -312,7 +312,7 @@ openwrt-feed: $(TARBALL)
 TESTFLAGS ?=
 
 check: all
-	bash tests/run-tests.sh $(TESTFLAGS) compile preprocessor stack keys bpfcd netns rest xdp xdp-examples tc-examples flow-examples acl frontends dedup portscan ecmp container install
+	bash tests/run-tests.sh $(TESTFLAGS) compile preprocessor stack values fields keys bpfcd netns rest xdp xdp-examples tc-examples flow-examples acl frontends dedup portscan ecmp container install
 
 # Compile-only checks of every field and command and of the error messages;
 # needs no root (the few commands that create maps are skipped without it).

@@ -17,7 +17,7 @@ The tests live in `tests/`. One runner, `tests/run-tests.sh` (or `./test.sh`, wh
 | Command | Root | What it runs |
 | :--- | :--- | :--- |
 | `make check-compile` | no | `compile`: every field and command compiles, and bad programs get clear errors |
-| `make check` | yes | compile, preprocessor, stack, keys, bpfcd, netns, rest, xdp, xdp-examples, tc-examples, flow-examples, acl, frontends, dedup, portscan, ecmp, container, install |
+| `make check` | yes | compile, preprocessor, stack, values, fields, keys, bpfcd, netns, rest, xdp, xdp-examples, tc-examples, flow-examples, acl, frontends, dedup, portscan, ecmp, container, install |
 | `make check-dataplane` | yes | `verifier-budget`, `dataplane`, `dataplane-udp` |
 | `make check-ecmp` | yes | `ecmp` |
 | `make check-linkcap` | yes | `linkcap` |
@@ -56,6 +56,7 @@ These compile programs but don't attach them, so they need no root and no networ
 | `preprocessor` | `include`, `const`, `define`, `repeat` and `when`: what `bpfc -E` expands each to, and the error messages. A last check that loads a program into the kernel needs root. |
 | `stack` | The stack layout: variables take as many slots as the program declares, and instructions fit their scratch space into what is left. The kernel tests need root. |
 | `values` | What programs compute, not only that they compile: each check runs a program once on a fixed frame with `BPF_PROG_TEST_RUN` (`tests/prog-test-run.c`) and looks at the map values and bytes it wrote. Byte order and variable sizes, MAC variables as numbers, MAC literals, 32-bit-and-wider constants, `match <port\|mac> %VAR`, `set val` slices. Needs root, `cc` and veth; no traffic, a few seconds. |
+| `fields` | Every packet and skb field, row by row from `tests/fields.tab`: what `get` stores at each variable size, that `match` with a constant and `match %VAR` agree with it and miss a value one bit off, that `get` then `set` leaves the frame unchanged, and what `set` writes, on IPv4 TCP/UDP/ICMP, IPv6, ARP, VLAN, MPLS and GRE frames, plus fields read on a frame that lacks them. Operations a field doesn't list must be refused, every field `bpfc -h` lists needs a row, and the field table in doc/language.md must match `tests/test-fields.sh --table`. Known failures are `known` lines in the table: they report as SKIP with the reason, and a known check that starts passing fails until its line is removed. About 1,200 checks; needs root, `cc` and veth; no traffic, under 10 seconds. The two documentation checks run without root. |
 | `install` | What `make install` puts where, in a scratch `DESTDIR`: binaries, man pages, docs, and everything under `programs/`. As root, it also runs the installed dataplane generator against the installed profiles. When `rpmbuild` is installed, it builds the RPMs and checks their file lists and dependencies. When `dpkg-buildpackage` and the Debian build dependencies are installed, it does the same for the .debs (`INSTALL_RPM=0` / `INSTALL_DEB=0` skip either). |
 
 ## Kernel and network tests (root)
@@ -193,3 +194,4 @@ Some suites take their own flags when run directly. For example, `bash tests/tes
 - `source tests/lib.sh` for `test_pass`, `test_fail`, `test_skip`, `check <name> <command...>`, `require_root <suite>`, `require_cmds <suite> <command...>` and `tests_exit`.
 - A result is any output line that ends in PASS, FAIL or SKIP. End the suite with `tests_exit`, so failures from checks run in the background (`&`) count too.
 - Put a header comment at the top: what the suite tests, how to run it, what it needs, and its topology.
+- A new packet or skb field needs a row in `tests/fields.tab` (and `bpfc -h`), then `tests/test-fields.sh --table` to refresh the table in doc/language.md. A new frame is a `frame` line of hex.

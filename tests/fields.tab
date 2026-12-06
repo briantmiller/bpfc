@@ -1,0 +1,192 @@
+# The packet and skb fields, one row each, for tests/test-fields.sh.
+#
+# Every row expands to a set of checks, run on the frame it names with
+# BPF_PROG_TEST_RUN: what get stores, at every variable size; that match with
+# a constant and match %VAR agree with get, and miss a value one bit off;
+# that get then set leaves the frame as it was; and what set with a constant
+# and set %VAR write. An operation the row does not list must be refused when
+# compiling, so this table is also the record of what each field supports
+# (tests/test-fields.sh --table prints it for doc/language.md).
+#
+#   field   the field, with any arguments joined by ':' (bytes:26:4, skb-cb:0)
+#   frame   a frame below
+#   ops     g get, m match <constant>, M match %VAR, s set <constant>,
+#           S set %VAR
+#   width   the field's size in bytes: get into a smaller variable is an error
+#   value   what get gives, written the way match takes it (a number, a MAC
+#           or an address); "absent": the field is not in this frame, so get
+#           gives 0, no match matches (not even 0) and set changes nothing
+#   new     a value for set; for an absent row, also one that must not match
+#   where   where set writes: a frame offset, ctx:<skb field> for the skb
+#           after the run, or "get" (read back with get in the program)
+#   bytes   what is there afterwards: hex bytes at the offset, or a number
+#
+# A field may have several rows (other frames). The checks are named
+# FLD-<field>-<frame>-[<size>-]<check>, and FLD-<field>-no-<op> for the
+# operations a field refuses.
+
+# Ethernet 02:11:22:33:44:55 <- 02:66:77:88:99:aa, IPv4 10.1.2.3 -> 10.4.5.6
+# TOS 0xb9, TTL 33, TCP 0x1122 -> 0x3344, seq 0x81020304, ack 0x85060708,
+# flags SYN+ACK, window 0x4321, 8 bytes of payload
+frame TCP4  0211223344550266778899aa080045b900301234000021066bce0a0102030a040506112233448102030485060708501243213fd000007061796c6f616421
+# the same addresses, UDP 0x1122 -> 0x3344
+frame UDP4  0211223344550266778899aa080045b900240001000021117e020a0102030a040506112233440010e3097061796c6f616421
+# ICMP echo request, code 3, id 0xabcd, seq 7
+frame ICMP4 0211223344550266778899aa0800450000200001000021017ecf0a0102030a04050608036d57abcd000770696e67
+# IPv6 2001:db8::1 -> 2001:db8::2, traffic class 0xb8, flow label 0x12345,
+# TCP 0x1122 -> 0x3344
+frame TCP6  0211223344550266778899aa86dd6b812345001c062120010db800000000000000000000000120010db800000000000000000000000211223344000000000000000050122000329f00007061796c6f616421
+# ARP reply 10.1.2.3 is-at 02:66:77:88:99:aa, to 10.4.5.6 at 02:11:22:33:44:55
+frame ARP   ffffffffffff0266778899aa080600010800060400020266778899aa0a0102030211223344550a040506
+# TCP4 with an offloaded 802.1Q tag, VLAN 0x123 priority 5. Frame lines may
+# end in commands that run first in each program: BPF_PROG_TEST_RUN cannot set
+# skb->vlan_tci, and on TC vlan-id reads the offloaded tag, which is where
+# the kernel puts the tag before TC ingress. (An in-frame tag reads 0 on TC.)
+frame VLAN  0211223344550266778899aa080045b900301234000021066bce0a0102030a040506112233448102030485060708501243213fd000007061796c6f616421 push-vlan 0x123 5
+# MPLS label 0x12345, bottom of stack, TTL 64, IPv4 UDP
+frame MPLS  0211223344550266778899aa8847123451404500001c0001000040115fc30a0102030a040506112233440008a06a
+# IPv4 GRE with key 0x11223344, protocol 0x0800, inner IPv4 UDP
+frame GRE   0211223344550266778899aa08004500003800010000212f7e890a0102030a04050620000800112233444500001c000100004011f97cc0a80001c0a800020035003500087e20
+
+# The skb fields every run starts with
+ctx mark=0x11223344,priority=0x10002,tstamp=0x123456789abc,cb0=0xc0c1c2c3,cb4=0xc4c5c6c7
+
+# field       frame ops   width value              new                where  bytes
+dst-mac       TCP4  gmMsS 6     02:11:22:33:44:55  02:aa:bb:cc:dd:ee  0      02aabbccddee
+src-mac       TCP4  gmMsS 6     02:66:77:88:99:aa  02:aa:bb:cc:dd:ee  6      02aabbccddee
+eth-proto     TCP4  gmMsS 2     0x0800             0x86dd             12     86dd
+vlan-id       VLAN  gmMsS 2     0x123              0x456              get    0x456
+arp-htype     ARP   gmMsS 2     1                  6                  14     0006
+arp-ptype     ARP   gmMsS 2     0x0800             0x86dd             16     86dd
+arp-hlen      ARP   gmMsS 1     6                  8                  18     08
+arp-plen      ARP   gmMsS 1     4                  16                 19     10
+arp-oper      ARP   gmMsS 2     2                  1                  20     0001
+arp-sha       ARP   gmMsS 6     02:66:77:88:99:aa  02:aa:bb:cc:dd:ee  22     02aabbccddee
+arp-spa       ARP   gmMsS 4     10.1.2.3           11.12.13.14        28     0b0c0d0e
+arp-tha       ARP   gmMsS 6     02:11:22:33:44:55  02:aa:bb:cc:dd:ee  32     02aabbccddee
+arp-tpa       ARP   gmMsS 4     10.4.5.6           11.12.13.14        38     0b0c0d0e
+mpls-label    MPLS  gmMsS 4     0x12345            0x54321            14     54321140
+mpls-bos      MPLS  gmMsS 1     1                  0                  14     12345040
+
+ip-src        TCP4  gmMsS 4     10.1.2.3           11.12.13.14        26     0b0c0d0e
+ip-dst        TCP4  gmMsS 4     10.4.5.6           11.12.13.14        30     0b0c0d0e
+ip-tos        TCP4  gmMsS 1     0xb9               0x28               15     28
+ip-proto      TCP4  gmMsS 1     6                  17                 23     11
+ip-ttl        TCP4  g     1     33                 -                  -      -
+dscp          TCP4  gmsS  1     46                 10                 15     29
+ecn           TCP4  gmsS  1     1                  3                  15     bb
+ip6-src       TCP6  gmMsS 16    2001:db8::1        2001:db8::5        22     20010db8000000000000000000000005
+ip6-dst       TCP6  gmMsS 16    2001:db8::2        2001:db8::5        38     20010db8000000000000000000000005
+ip6-proto     TCP6  gmMsS 1     6                  17                 20     11
+ip6-tclass    TCP6  gmMsS 1     0xb8               0x28               14     62812345
+ip6-flow      TCP6  gmMsS 4     0x12345            0x54321            14     6b854321
+gre-proto     GRE   gmM   2     0x0800             0x86dd             -      -
+gre-key       GRE   gmM   4     0x11223344         0x55667788         -      -
+
+tcp-src       TCP4  gmMsS 2     0x1122             0x5566             34     5566
+tcp-dst       TCP4  gmMsS 2     0x3344             0x5566             36     5566
+udp-src       UDP4  gmMsS 2     0x1122             0x5566             34     5566
+udp-dst       UDP4  gmMsS 2     0x3344             0x5566             36     5566
+src-port      TCP4  gmMsS 2     0x1122             0x5566             34     5566
+src-port      UDP4  gmMsS 2     0x1122             0x5566             34     5566
+dst-port      TCP4  gmMsS 2     0x3344             0x5566             36     5566
+dst-port      UDP4  gmMsS 2     0x3344             0x5566             36     5566
+icmp-type     ICMP4 gmMsS 1     8                  0                  34     00
+icmp-code     ICMP4 g     1     3                  -                  -      -
+icmp-id       ICMP4 g     2     0xabcd             -                  -      -
+tcp-flags     TCP4  g     1     0x12               -                  -      -
+tcp-seq       TCP4  g     4     0x81020304         -                  -      -
+tcp-ack       TCP4  g     4     0x85060708         -                  -      -
+tcp-win       TCP4  g     2     0x4321             -                  -      -
+tcp-hlen      TCP4  g     1     20                 -                  -      -
+l4-off        TCP4  g     2     34                 -                  -      -
+payload-off   TCP4  g     2     54                 -                  -      -
+payload-off   UDP4  g     2     42                 -                  -      -
+payload-len   TCP4  g     2     8                  -                  -      -
+l4-proto      TCP4  g     1     6                  -                  -      -
+l4-proto      TCP6  g     1     6                  -                  -      -
+frag-off      TCP4  g     2     0                  -                  -      -
+
+bytes:26:4    TCP4  gsS   4     0x0a010203         0x0b0c0d0e         26     0b0c0d0e
+bytes:34:2    TCP4  gsS   2     0x1122             0x5566             34     5566
+bytes:15:1    TCP4  gsS   1     0xb9               0x28               15     28
+bytes:0:8     TCP4  gsS   8     0x0211223344550266 0x0102030405060708 0      0102030405060708
+
+skb-mark      TCP4  gmMsS 4     0x11223344         0x55667788         ctx:mark      0x55667788
+skb-priority  TCP4  gmMsS 4     0x10002            0x30004            ctx:priority  0x30004
+skb-cb:0      TCP4  gmMsS 4     0xc0c1c2c3         0x01020304         ctx:cb0       0x01020304
+skb-cb:4      TCP4  gmMsS 4     0xc4c5c6c7         0x01020304         ctx:cb4       0x01020304
+tstamp        TCP4  gsS   8     0x123456789abc     0x223456789abc     ctx:tstamp    0x223456789abc
+protocol      TCP4  gmMsS 2     0x0800             0x86dd             get    0x86dd
+len           TCP4  gmMsS 4     62                 40                 get    40
+queue         TCP4  gmMsS 2     0                  3                  get    3
+skb-hash      TCP4  gmMsS 4     0                  0x12345678         get    0x12345678
+skb-ifindex   TCP4  gmM   4     1                  -                  -      -
+skb-ingress   TCP4  gmM   4     0                  -                  -      -
+gso-segs      TCP4  gmM   4     0                  -                  -      -
+dev-type      TCP4  gmM   2     1                  -                  -      -
+
+# Not in this frame: get gives 0 and nothing matches or changes
+tcp-src       UDP4  gmMsS 2     absent             0x1122             -      -
+tcp-dst       TCP6  gmMsS 2     absent             0x3344             -      -
+udp-dst       TCP4  gmMsS 2     absent             0x3344             -      -
+icmp-type     TCP4  gmMsS 1     absent             8                  -      -
+src-port      ICMP4 gmMsS 2     absent             0x1122             -      -
+tcp-seq       UDP4  g     4     absent             -                  -      -
+payload-len   TCP6  g     2     absent             -                  -      -
+
+# Fields help or language.md names that have no row, and why
+untested dev-kind     match only, by name, decided when compiling
+untested flow-key     a hash: tests/test-keys.sh checks its values
+untested ip-src/24    a pack width, not a field
+untested cpu          get only; the CPU number varies
+untested time         get only; the clock varies
+untested random       get only; random
+
+# Known failures: checks that fail today, reported as SKIP with the reason.
+# The first word is a pattern for check names. A known check that passes is
+# a FAIL, and so is a line that matches no check, so the lines are taken out
+# as the compiler is fixed.
+
+# get into a variable smaller than the field truncates it (language audit
+# 2.2); only the MACs, addresses, eth-proto, arp-htype/ptype/oper, gre-*,
+# tcp-* and udp-* refuse it so far
+known FLD-vlan-id-*-narrow       get truncates into a smaller variable
+known FLD-mpls-label-*-narrow    get truncates into a smaller variable
+known FLD-ip6-flow-*-narrow      get truncates into a smaller variable
+known FLD-src-port-*-narrow      get truncates into a smaller variable
+known FLD-dst-port-*-narrow      get truncates into a smaller variable
+known FLD-icmp-id-*-narrow       get truncates into a smaller variable
+known FLD-tcp-seq-*-narrow       get truncates into a smaller variable
+known FLD-tcp-ack-*-narrow       get truncates into a smaller variable
+known FLD-tcp-win-*-narrow       get truncates into a smaller variable
+known FLD-l4-off-*-narrow        get truncates into a smaller variable
+known FLD-payload-off-*-narrow   get truncates into a smaller variable
+known FLD-payload-len-*-narrow   get truncates into a smaller variable
+known FLD-frag-off-*-narrow      get truncates into a smaller variable
+known FLD-bytes-*-narrow         get truncates into a smaller variable
+known FLD-skb-mark-*-narrow      get truncates into a smaller variable
+known FLD-skb-priority-*-narrow  get truncates into a smaller variable
+known FLD-skb-cb-*-narrow        get truncates into a smaller variable
+known FLD-tstamp-*-narrow        get truncates into a smaller variable
+known FLD-protocol-*-narrow      get truncates into a smaller variable
+known FLD-len-*-narrow           get truncates into a smaller variable
+known FLD-queue-*-narrow         get truncates into a smaller variable
+known FLD-skb-hash-*-narrow      get truncates into a smaller variable
+known FLD-skb-ifindex-*-narrow   get truncates into a smaller variable
+known FLD-skb-ingress-*-narrow   get truncates into a smaller variable
+known FLD-gso-segs-*-narrow      get truncates into a smaller variable
+known FLD-dev-type-*-narrow      get truncates into a smaller variable
+
+# tcp-* and udp-* get and match read the L4 header of any IPv4 packet (set
+# checks the protocol), so match tcp-dst 53 matches UDP DNS
+known FLD-tcp-src-UDP4-get-0           get and match do not check the protocol
+known FLD-tcp-src-UDP4-no-match        get and match do not check the protocol
+known FLD-tcp-src-UDP4-no-match-var    get and match do not check the protocol
+known FLD-udp-dst-TCP4-get-0           get and match do not check the protocol
+known FLD-udp-dst-TCP4-no-match        get and match do not check the protocol
+known FLD-udp-dst-TCP4-no-match-var    get and match do not check the protocol
+
+# set icmp-type does not check the protocol: on TCP it overwrites the source
+# port (get and match do check)
+known FLD-icmp-type-TCP4-set*          set writes into a non-ICMP packet

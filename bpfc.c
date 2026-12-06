@@ -2629,6 +2629,12 @@ static const char *canon_cmp_op(const char *op) {
 
 static void compile_match_slice(const char *var1_name, const char *op, const char *var2_or_val);
 static int slice_operand(const char *v);
+static int canon_is_cmp(const char *w) {
+    static const char *ops[] = {"eq", "ne", "lt", "gt", "le", "ge", "seq-lt", "seq-le", "seq-gt", "seq-ge", NULL};
+    w = canon_cmp_op(w);
+    for (int i = 0; ops[i]; i++) if (!strcmp(w, ops[i])) return 1;
+    return 0;
+}
 
 void compile_match_var(const char *var1_name, const char *op, const char *var2_or_val) {
     /* byte slices on either side: VAR[a:b] / %VAR[a:b] */
@@ -7792,7 +7798,7 @@ void help(const char *arg0) {
 	"dev-kind"		,"device kind of the -i interface (veth, gre, gretap, vxlan, wireguard, ...; nic, lo) - match only",
 	"skb-ingress"		,"ingress interface number - get/match only",
 	"protocol"		,"Packet protocol number",
-	"len"			,"Packet length - get/match only",
+	"len"			,"Packet length; set trims or extends the packet",
     };
     char *misc_fields[] = {
 	"map <key> <val>"	,"get/set value from persistent map",
@@ -10376,6 +10382,85 @@ int process_cmd(char *cmd, const char *dir) {
     return rc;
 }
 
+/*
+ * The words each command takes, counting the command itself. Extra words
+ * used to be ignored, so a missing ';' merged two commands without a word
+ * ("decl T 4" + newline + "set val T 7" compiled to "decl T 4"). Commands
+ * with their own parser (hash, pack, log, fib-lookup, match seen, ...)
+ * check their own words. Returns 0 when the count is right.
+ */
+static int canon_is_cmp(const char *w);
+static int var_declared(const char *name) {
+    if (name[0] == '%') name++;
+    for (int i = 0; i < num_vars; i++) if (!vars[i].free && !strcmp(vars[i].name, name)) return 1;
+    return 0;
+}
+/* phase 0: too many words (checked first, before anything reads them);
+ * phase 1: too few (after the commands' own usage messages) */
+static int check_word_count(char **tok, int t, int phase) {
+    static const struct { const char *op; int lo, hi; } T[] = {
+        {"drop", 1, 1}, {"continue", 1, 1}, {"accept", 1, 1}, {"tx", 1, 1}, {"reclassify", 1, 1},
+        {"redirect", 2, 3}, {"redirect-neigh", 2, 2}, {"clone", 2, 3},
+        {"label", 2, 2}, {"goto", 2, 2}, {"end-match", 1, 1}, {"end-if", 1, 1}, {"else", 1, 1},
+        {"start-loop", 1, 1}, {"loop", 2, 2}, {"set-reg-loop", 2, 2}, {"dec-reg-loop", 1, 2}, {"loop-reg", 1, 1},
+        {"tcp-option", 3, 4}, {"fill-bytes", 4, 4}, {"decl", 3, 3}, {"free", 2, 2},
+        {"push-eth", 3, 3}, {"pop-eth", 1, 1}, {"push-vlan", 2, 3}, {"pop-vlan", 1, 1}, {"push-qinq", 3, 5},
+        {"encap-mpls", 5, 5}, {"decap-mpls", 1, 1}, {"encap-gre", 7, 7}, {"decap-gre", 1, 1},
+        {"add-l2-bytes", 2, 2}, {"del-l2-bytes", 2, 2}, {"add-head-bytes", 2, 2},
+        {"add-bytes", 3, 3}, {"del-bytes", 3, 3},
+        {"recalc-tcp-csum", 1, 3}, {"recalc-udp-csum", 1, 3}, {"calc-csum", 3, 5},
+        {"ip-frag", 3, 4}, {"ip-defrag", 1, 1}, {"debug-log", 2, 32},
+        {"buffer-map", 2, 3}, {"shared-buffer-map", 2, 4}, {"array-map", 3, 3}, {"hash-map", 3, 3},
+        {"calc-map", 5, 6}, {"xor-packet", 3, 5}, {"xor-packet-keyed", 4, 6},
+        {"zero-buffer", 3, 4}, {"zero-buffer-keyed", 4, 5},
+        {"strip-l2", 3, 3}, {"insert-l2", 2, 3}, {"remove-l2", 2, 3},
+        {"save-packet", 3, 5}, {"save-packet-keyed", 4, 6}, {"load-packet", 3, 5}, {"load-packet-keyed", 4, 6},
+    };
+    const char *op = tok[0], *a1 = t > 1 ? tok[1] : "";
+    int lo = -1, hi = -1;
+    char what[96];
+    snprintf(what, sizeof(what), "%s", op);
+    for (unsigned i = 0; i < sizeof(T) / sizeof(T[0]); i++)
+        if (!strcmp(op, T[i].op)) { lo = T[i].lo; hi = T[i].hi; break; }
+    if (!strcmp(op, "get") && t > 1) {
+        snprintf(what, sizeof(what), "get %s", a1);
+        if (!strcmp(a1, "bytes") || !strcmp(a1, "map")) lo = hi = 5;
+        else if (!strcmp(a1, "skb-cb")) lo = hi = 4;
+        else if (!strcmp(a1, "flow-key")) { lo = 3; hi = 4; }
+        else lo = hi = 3;
+    } else if (!strcmp(op, "set") && t > 1) {
+        snprintf(what, sizeof(what), "set %s", a1);
+        if (!strcmp(a1, "bytes") || !strcmp(a1, "map")) lo = hi = 5;
+        else if (!strcmp(a1, "val") || !strcmp(a1, "skb-cb")) lo = hi = 4;
+        else lo = hi = 3;
+    } else if (!strcmp(op, "calc") && t > 1) {
+        snprintf(what, sizeof(what), "calc %s", a1);
+        if (!strcmp(a1, "not")) lo = hi = 3;
+        else if (!strcmp(a1, "bswap")) { lo = 3; hi = 4; }
+        else if (strcmp(a1, "hton") && strcmp(a1, "ntoh")) lo = hi = 4;
+    } else if ((!strcmp(op, "match") || !strcmp(op, "if")) && t > 2) {
+        snprintf(what, sizeof(what), "%s %s", op, a1);
+        if (!strcmp(a1, "seen") || !strcmp(a1, "over-rate") || !strcmp(tok[2], "in") || !strcmp(a1, "tcp-flags"))
+            ;                                            /* their own parsers */
+        else if (!strcmp(a1, "val")) lo = hi = 5;
+        else if (!strcmp(a1, "skb-cb")) lo = hi = 4;
+        else if (canon_is_cmp(tok[2]) || (t == 4 && var_declared(a1))) {   /* if A eq B (a bad op: the dispatcher says so) */
+            lo = hi = 4; snprintf(what, sizeof(what), "%s", op);
+        }
+        else lo = hi = 3;                                /* match <field> <value> */
+    }
+    if (phase == 0 && hi >= 0 && t > hi) {
+        fprintf(stderr, "Error: %s: unexpected '%s'%s (a missing ';' before it?)\n", what, tok[hi],
+                t > hi + 1 ? " and what follows" : "");
+        return 1;
+    }
+    if (phase == 1 && lo >= 0 && t < lo) {
+        fprintf(stderr, "Error: %s: missing %s (bpfc -h shows the usage)\n", what, lo - t == 1 ? "a word" : "words");
+        return 1;
+    }
+    return 0;
+}
+
 static int process_cmd_1(char *cmd, const char *dir) {
 
 	char *save_w ;
@@ -10399,6 +10484,7 @@ static int process_cmd_1(char *cmd, const char *dir) {
 		fprintf(stderr, "Error: '%s' has more than 32 words\n", tok[0]);
 		return 1;
 	}
+	if (check_word_count(tok, t, 0)) return 1;
 	/* Hex literals (0x...) become decimal, so the many fields read with
 	 * atoi() get their value: "set ip-tos 0x10" used to write 0. */
 	static char hexbuf[32][24];
@@ -10492,9 +10578,11 @@ static int process_cmd_1(char *cmd, const char *dir) {
 		}
 	}
 
+	if (check_word_count(tok, t, 1)) return 1;
+
 	if (last_cmd_terminal && (!strcmp(op, "drop") || !strcmp(op, "continue") || !strcmp(op, "accept") || !strcmp(op, "tx") ||
 	                          !strcmp(op, "reclassify") || !strcmp(op, "redirect") || !strcmp(op, "redirect-neigh"))) {
-		printf("error with cmd '%s', last command was terminal, must have end-if, end-match or else\n", op);
+		fprintf(stderr, "Error: %s after a terminal command: it can never run (end the block with end-if, end-match or else first)\n", op);
 		return 1;
 	}
 
@@ -10537,7 +10625,7 @@ static int process_cmd_1(char *cmd, const char *dir) {
         }
 
 	if (last_cmd_terminal) {
-		printf("error with cmd '%s', last command was terminal, must have end-if, end-match or else\n",op);
+		fprintf(stderr, "Error: %s after a terminal command: it can never run (end the block with end-if, end-match or else first)\n", op);
 		return 1;
 	}
 	last_cmd_terminal = 0;
@@ -10640,7 +10728,11 @@ static int process_cmd_1(char *cmd, const char *dir) {
 	    else if (strcmp(f,"l4-off")==0) compile_get_l4_field(L4F_OFF, var);
 	    else if (strcmp(f,"payload-off")==0) compile_get_l4_field(L4F_PAYOFF, var);
 	    else if (strcmp(f,"payload-len")==0) compile_get_l4_field(L4F_PAYLEN, var);
-	    else if (strcmp(f,"flow-key")==0) compile_get_flow_key(var, t > 3 ? (strcmp(tok[3],"reverse")==0 ? 1 : strcmp(tok[3],"symmetric")==0 ? 2 : -1) : 0);
+	    else if (strcmp(f,"flow-key")==0) {
+                int mode = t > 3 ? (strcmp(tok[3],"reverse")==0 ? 1 : strcmp(tok[3],"symmetric")==0 ? 2 : -1) : 0;
+                if (mode < 0) { fprintf(stderr, "Error: get flow-key: '%s': reverse or symmetric\n", tok[3]); return 1; }
+                compile_get_flow_key(var, mode);
+            }
 	    else if (strcmp(f,"tstamp")==0) compile_get_tstamp(var);
             else if (strcmp(f,"ip-tos")==0) compile_get_field(15,1,var);
             else if (strcmp(f,"ip-len")==0) compile_get_field(16,2,var);
@@ -11085,7 +11177,11 @@ static int process_cmd_1(char *cmd, const char *dir) {
                 }
 		else if (strcmp(tok[k], "iface") == 0 && (k + 1) < t) 
                     custom_iface = tok[++k];
-                else
+                else if (custom_dst_ip) {
+                    /* a second address used to replace the first silently */
+                    fprintf(stderr, "Error: fib-lookup: '%s' after the address %s (one address to look up)\n", tok[k], custom_dst_ip);
+                    exit(1);
+                } else
                     custom_dst_ip = tok[k];
             }
 
@@ -11110,7 +11206,15 @@ static int process_cmd_1(char *cmd, const char *dir) {
         else if (strcmp(op, "clone")==0) compile_clone(a1, a2?a2:dir);
         else if (strcmp(op, "ip-frag")==0) compile_ip_frag(atoi(a1), atoi(a2), a3?a3:dir);
         else if (strcmp(op, "ip-defrag")==0) compile_ip_defrag(dir);
-        else if (strcmp(op, "debug-log")==0) compile_debug_log(a1);
+        else if (strcmp(op, "debug-log")==0) {
+            /* the message is all the words (it used to be the first only) */
+            char msg[256] = "";
+            for (int k = 1; k < t; k++) {
+                if (k > 1) strncat(msg, " ", sizeof(msg) - strlen(msg) - 1);
+                strncat(msg, tok[k], sizeof(msg) - strlen(msg) - 1);
+            }
+            compile_debug_log(msg);
+        }
         else if (strcmp(op, "buffer-map")==0 && t > 1) {
             get_or_create_buffer_map_sized(a1, 1, 1, t > 2 ? (uint32_t)strtoul(a2, NULL, 0) : 0, 1);
 	} else if (strcmp(op, "shared-buffer-map")==0 && t > 1) {
@@ -11176,22 +11280,62 @@ static int process_cmd_1(char *cmd, const char *dir) {
 	return 0;
 }
 
+/*
+ * Where the command being compiled came from: the preprocessor records the
+ * file and line of every command it emits (pp_outfile/pp_outline, in order),
+ * and the program's top-level list walks them in step. If compiling stops
+ * in the middle of a command (an error message and exit(1), or a failure
+ * returned up to main), report_cmd_location() names it at exit.
+ */
+static const char **pp_outfile;
+static int *pp_outline;
+static int pp_outcmds;
+static int list_depth, top_cmd_index, in_cmd;
+static const char *cur_cmd_file;
+static int cur_cmd_line;
+static char cur_cmd_text[256];
+const char *frontend_note;      /* set when a frontend generated the program */
+
+static void report_cmd_location(void) {
+    if (!in_cmd) return;
+    fflush(stdout);
+    if (cur_cmd_file)
+        fprintf(stderr, "  at %s:%d: %s%s\n", cur_cmd_file, cur_cmd_line, cur_cmd_text,
+                frontend_note ? frontend_note : "");
+    else
+        fprintf(stderr, "  in: %s\n", cur_cmd_text);
+}
+
 int process_cmd_list(char *instr, const char *dir) {
+    static int hooked;
+    if (!hooked) { atexit(report_cmd_location); hooked = 1; }
+    int top = ++list_depth == 1;
     char *save_c, *cmd = strtok_r(instr, ";", &save_c);
     while (cmd) {
+        int idx = top ? top_cmd_index++ : -1;
 	while (*cmd == '\n' || *cmd == '\r' || *cmd == ' ' || *cmd == '\t') {
                 ++cmd;
 		if (strlen(cmd) == 0)
 			break;
         }
         if (strlen(cmd)!=0 && cmd[0] != '#') {
+            if (top) {
+                cur_cmd_file = idx < pp_outcmds && pp_outfile ? pp_outfile[idx] : NULL;
+                cur_cmd_line = idx < pp_outcmds && pp_outline ? pp_outline[idx] : 0;
+                snprintf(cur_cmd_text, sizeof(cur_cmd_text), "%s", cmd);
+                for (char *q = cur_cmd_text; *q; q++) if (*q == '\n' || *q == '\r') *q = ' ';
+                in_cmd = 1;
+            }
             if(process_cmd(cmd, dir)) {
-                    return 1;
+                    list_depth--;
+                    return 1;          /* in_cmd stays set: the exit names it */
 	    }
+            if (top) in_cmd = 0;
             release_scratch();
         }
         cmd = strtok_r(NULL, ";", &save_c);
     }
+    list_depth--;
     return 0;
 }
 
@@ -11338,12 +11482,22 @@ static void pp_put(struct pp_buf *b, const char *s, size_t n) {
     b->s[b->len] = 0;
 }
 
+/* file and line of each command in pp_out, for compile errors */
+static const char **pp_outfile;
+static int *pp_outline;
+static int pp_capoutloc;
+
 static int pp_emit(const struct pp_cmd *c, const char *text) {
     if (++pp_outcmds > PP_MAX_OUTPUT_CMDS) {
         pp_err(c, "expansion produced more than %d commands (runaway repeat or macro?)",
                PP_MAX_OUTPUT_CMDS);
         return -1;
     }
+    int cap = pp_capoutloc;
+    pp_outfile = pp_grow(pp_outfile, &cap, pp_outcmds, sizeof(*pp_outfile));
+    pp_outline = pp_grow(pp_outline, &pp_capoutloc, pp_outcmds, sizeof(*pp_outline));
+    pp_outfile[pp_outcmds - 1] = c ? c->file : NULL;
+    pp_outline[pp_outcmds - 1] = c ? c->line : 0;
     struct pp_buf b = { pp_out, pp_outlen, pp_outcap };
     pp_put(&b, text, strlen(text));
     pp_put(&b, ";\n", 2);
@@ -11364,8 +11518,31 @@ static int pp_emitf(const struct pp_cmd *c, const char *fmt, ...) {
  * on. A command starting with '#' is a comment (files lose theirs up to the
  * end of the line in read_instructions_from_file). Newlines and tabs become
  * spaces. Returns the index of the first new command. */
-static int pp_split(const char *text, const char *file) {
+/*
+ * Comments: '#' or '//' at the start of a word (the start of a line, or after
+ * a space, tab or ';') runs to the end of the line, outside double quotes.
+ * A word start is needed so "http://...", "a//b" and "x#1" stay as they are.
+ * They become spaces; newlines stay, for line numbers.
+ */
+static char *pp_strip_comments(const char *text) {
+    char *o = pp_strdup(text);
+    int inq = 0;
+    for (char *p = o; *p; p++) {
+        if (*p == '\n') { inq = 0; continue; }
+        if (*p == '"') { inq = !inq; continue; }
+        if (inq) continue;
+        int start = p == o || p[-1] == ' ' || p[-1] == '\t' || p[-1] == '\n' || p[-1] == '\r' || p[-1] == ';';
+        if (start && (*p == '#' || (p[0] == '/' && p[1] == '/')))
+            while (*p && *p != '\n') *p++ = ' ';
+        if (!*p) break;
+        if (*p == '\n') inq = 0;
+    }
+    return o;
+}
+
+static int pp_split(const char *text_in, const char *file) {
     int first = pp_ncmds, line = 1;
+    char *text = pp_strip_comments(text_in);
     const char *p = text;
     while (*p) {
         while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
@@ -11389,6 +11566,7 @@ static int pp_split(const char *text, const char *file) {
         pp_cmds = pp_grow(pp_cmds, &pp_capcmds, pp_ncmds + 1, sizeof(*pp_cmds));
         pp_cmds[pp_ncmds++] = (struct pp_cmd){ t, file, sline };
     }
+    free(text);
     return first;
 }
 
@@ -12477,6 +12655,7 @@ int main(int argc, char **argv) {
     instr = pp_run(instr, filename);
     if (!instr) return 1;
     if (fe_path[0]) pp_add_file(fe_path);
+    if (fe_path[0]) frontend_note = " (a line of the bpfc the frontend generated: bpfc -G FILE writes it)";
     /* -I: the program's name (the name command), before compiling, so it is
      * known even when the kernel rejects the program. */
     {

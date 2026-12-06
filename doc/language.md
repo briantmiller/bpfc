@@ -20,7 +20,16 @@ This is the full reference for the bpfc language. The [README](../README.md#lang
 
 ## Program structure
 
-A program is a list of commands separated by semicolons. On the command line it is one quoted string; in a file (`-f`, or a file bpfcd manages) you can put one command per line, several per line, or both, and `#` starts a comment that runs to the end of the line. Indentation is free.
+A program is a list of commands, each ending with a semicolon (the last one may leave it out). On the command line it is one quoted string; in a file (`-f`, or a file bpfcd manages) you can put one command per line, several per line, or both. Indentation is free. A newline does not end a command: every command still needs its `;`.
+
+**Comments.** `#` or `//` at the start of a word (at the start of a line, or after a space, a tab or a `;`) comments out the rest of the line: `drop;  # done`, `set ip-tos 0; // clear it`. Inside double quotes, or in the middle of a word (`http://...`, `a#b`), they are ordinary characters. On the command line the rest of the line is the rest of the program.
+
+**Every word counts.** A command with more words than it takes is an error, not ignored, so a forgotten `;` is caught: `decl T 4` + newline + `set val T 7` reports `decl: unexpected 'set' and what follows (a missing ';' before it?)`. Errors name the file and line of the command, inside includes and macros too:
+
+```
+Error: drop: unexpected 'now' (a missing ';' before it?)
+  at prog.bpfc:4: drop now
+```
 
 Variables (`%NAME` when read) live on the 512-byte eBPF stack. A variable holds a number in host byte order: commands convert when they read or write the packet, so a program never converts (see [Variables and byte order](#variables-and-byte-order)).
 
@@ -140,8 +149,77 @@ Fields support extraction (`get <field> <VAR>`), assignment (`set <field> <val |
 * **Any-protocol fields (`get`, `set` ports):** `src-port`, `dst-port` (TCP, UDP or SCTP; 0 for other protocols and fragments; `set` rewrites TCP or UDP with the checksum), `dscp`, `ecn` (`set` keeps the other bits of the TOS byte; names above), `ip-ttl`, `icmp-type`, `icmp-code`, `icmp-id` (`get` only; `icmp-id` for echo requests and replies), `l4-proto` (`get` only: the transport protocol, for IPv6 after the extension headers) and `frag-off` (`get` only: the fragment offset, 0 when the packet is not a later fragment).
 * **Generic:** `bytes <offset | %VAR> <length>` - with a variable offset the bytes are read with `bpf_skb_load_bytes` (0 if outside the packet) and written with `bpf_skb_store_bytes` (nothing written if outside). Lengths 1, 2, 4 and 8. Both directions use network byte order for the packet: `get bytes` gives the number the bytes spell (high byte first), and `set bytes` writes a number that way, from a constant or a variable alike, so a value read with `get bytes` goes back unchanged (`get bytes 26 4 A; set bytes 30 4 %A` copies four bytes). (Before 5bfe81c, `set bytes` wrote a variable in host byte order and programs used `calc hton` first; `calc hton` is now an error, so take those out.)
 
+### Which fields take which operations
+What each field supports, and its size: declare a variable for `get` at least that size (an IPv6 address needs 16 bytes). `match tcp-flags` takes flag names, not a number (above). tests/fields.tab is where this comes from: tests/test-fields.sh checks every entry with `BPF_PROG_TEST_RUN`, including that the operations left blank are refused, and fails when this table and `tests/test-fields.sh --table` differ.
+
+<!-- fields table: tests/test-fields.sh --table -->
+| Field | get | match | match %VAR | set | set %VAR | Bytes |
+|---|---|---|---|---|---|---|
+| `dst-mac` | yes | yes | yes | yes | yes | 6 |
+| `src-mac` | yes | yes | yes | yes | yes | 6 |
+| `eth-proto` | yes | yes | yes | yes | yes | 2 |
+| `vlan-id` | yes | yes | yes | yes | yes | 2 |
+| `arp-htype` | yes | yes | yes | yes | yes | 2 |
+| `arp-ptype` | yes | yes | yes | yes | yes | 2 |
+| `arp-hlen` | yes | yes | yes | yes | yes | 1 |
+| `arp-plen` | yes | yes | yes | yes | yes | 1 |
+| `arp-oper` | yes | yes | yes | yes | yes | 2 |
+| `arp-sha` | yes | yes | yes | yes | yes | 6 |
+| `arp-spa` | yes | yes | yes | yes | yes | 4 |
+| `arp-tha` | yes | yes | yes | yes | yes | 6 |
+| `arp-tpa` | yes | yes | yes | yes | yes | 4 |
+| `mpls-label` | yes | yes | yes | yes | yes | 4 |
+| `mpls-bos` | yes | yes | yes | yes | yes | 1 |
+| `ip-src` | yes | yes | yes | yes | yes | 4 |
+| `ip-dst` | yes | yes | yes | yes | yes | 4 |
+| `ip-tos` | yes | yes | yes | yes | yes | 1 |
+| `ip-proto` | yes | yes | yes | yes | yes | 1 |
+| `ip-ttl` | yes |  |  |  |  | 1 |
+| `dscp` | yes | yes |  | yes | yes | 1 |
+| `ecn` | yes | yes |  | yes | yes | 1 |
+| `ip6-src` | yes | yes | yes | yes | yes | 16 |
+| `ip6-dst` | yes | yes | yes | yes | yes | 16 |
+| `ip6-proto` | yes | yes | yes | yes | yes | 1 |
+| `ip6-tclass` | yes | yes | yes | yes | yes | 1 |
+| `ip6-flow` | yes | yes | yes | yes | yes | 4 |
+| `gre-proto` | yes | yes | yes |  |  | 2 |
+| `gre-key` | yes | yes | yes |  |  | 4 |
+| `tcp-src` | yes | yes | yes | yes | yes | 2 |
+| `tcp-dst` | yes | yes | yes | yes | yes | 2 |
+| `udp-src` | yes | yes | yes | yes | yes | 2 |
+| `udp-dst` | yes | yes | yes | yes | yes | 2 |
+| `src-port` | yes | yes | yes | yes | yes | 2 |
+| `dst-port` | yes | yes | yes | yes | yes | 2 |
+| `icmp-type` | yes | yes | yes | yes | yes | 1 |
+| `icmp-code` | yes |  |  |  |  | 1 |
+| `icmp-id` | yes |  |  |  |  | 2 |
+| `tcp-flags` | yes |  |  |  |  | 1 |
+| `tcp-seq` | yes |  |  |  |  | 4 |
+| `tcp-ack` | yes |  |  |  |  | 4 |
+| `tcp-win` | yes |  |  |  |  | 2 |
+| `tcp-hlen` | yes |  |  |  |  | 1 |
+| `l4-off` | yes |  |  |  |  | 2 |
+| `payload-off` | yes |  |  |  |  | 2 |
+| `payload-len` | yes |  |  |  |  | 2 |
+| `l4-proto` | yes |  |  |  |  | 1 |
+| `frag-off` | yes |  |  |  |  | 2 |
+| `bytes <off> <len>` | yes |  |  | yes | yes | len |
+| `skb-mark` | yes | yes | yes | yes | yes | 4 |
+| `skb-priority` | yes | yes | yes | yes | yes | 4 |
+| `skb-cb <0-4>` | yes | yes | yes | yes | yes | 4 |
+| `tstamp` | yes |  |  | yes | yes | 8 |
+| `protocol` | yes | yes | yes | yes | yes | 2 |
+| `len` | yes | yes | yes | yes | yes | 4 |
+| `queue` | yes | yes | yes | yes | yes | 2 |
+| `skb-hash` | yes | yes | yes | yes | yes | 4 |
+| `skb-ifindex` | yes | yes | yes |  |  | 4 |
+| `skb-ingress` | yes | yes | yes |  |  | 4 |
+| `gso-segs` | yes | yes | yes |  |  | 4 |
+| `dev-type` | yes | yes | yes |  |  | 2 |
+<!-- end of fields table -->
+
 ## Context Metadata (`__sk_buff`)
-* `len` - Packet length (`u32`).
+* `len` - Packet length (`u32`). `set len <n | %V>` changes it (`bpf_skb_change_tail`: trims the packet, or adds zero bytes at the end).
 * `protocol` - Protocol stored in sk_buff, as an EtherType (`match protocol 0x0800`; `get` stores it in host order).
 * `skb-ifindex` - Interface number associated with sk_buff.
 * `dev-type` (get/match), `dev-kind` (match) - The device type (`skb->dev->type`, ARPHRD: 1 Ethernet, 772 loopback, 778 GRE, 768 IPIP, 65534 none, e.g. wireguard and tun) and kind (`veth`, `gre`, `vxlan`, ...; `nic` without a kind, `lo`) of the `-i` interface. They are looked up when compiling (TC programs cannot read `skb->dev`), so a match costs no instructions: it is always true, or its block is never entered. Without `-i`, pass `-s IFTYPE=<n> -s IFKIND=<kind>`.

@@ -48,8 +48,16 @@ function expect_error() {
 expect_expand PP-passthrough $'match tcp;\nmatch tcp-dst 23;\ndrop;' \
 	"match tcp; match tcp-dst 23; drop"
 
+# '#' or '//' starting a word comments out the rest of the line (it used to
+# end at the next ';', and only a '#' that started a command counted)
 expect_expand PP-comments $'match tcp;\ndrop;' \
-	"# note; match tcp; #another; drop"
+	$'# note; match udp\nmatch tcp; #another; drop udp\ndrop // done; end-match'
+expect_expand PP-comment-semicolons $'match tcp;' "match tcp; # drop; end-match"
+expect_expand PP-comment-word-start $'debug-log a#b http://x/y//z;' "debug-log a#b http://x/y//z"
+expect_expand PP-comment-quotes $'debug-log "# not // a comment";' 'debug-log "# not // a comment"; # but this is'
+expect_expand PP-comment-after-tab $'drop;' $'drop;\t# tab first'
+expect_expand PP-comment-macro $'decl X 4;' $'define m; # a macro\ndecl X 4; // in a macro\nend-define;\nm'
+
 
 expect_expand PP-const $'set val X 34997;\nset val Y 0x88B5;\nset src-mac aa:bb:cc:dd:ee:ff;' \
 	'const A 0x8800 + 0xB5; const B 0x88B5; const MAC aa:bb:cc:dd:ee:ff; set val X $A; set val Y $B; set src-mac $MAC'

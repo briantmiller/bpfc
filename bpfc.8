@@ -168,7 +168,7 @@ Verbose compiler output.
 .SH EXIT STATUS
 0 on success. 1 if the program cannot be compiled, is rejected by the kernel verifier, or cannot be attached or detached; the kernel's reason is printed. Earlier versions could report success when attaching failed.
 .SH INSTRUCTION SYNTAX
-Instructions are provided as a single string argument, separated by semicolons. 
+Instructions are provided as a single string argument (or a file, \fB\-f\fR), each ending with a semicolon; a newline does not end one. \fB#\fR or \fB//\fR at the start of a word comments out the rest of the line (not inside double quotes or in the middle of a word). A command with more words than it takes is an error, which catches a missing semicolon. Compile errors name the file and line of the command (\fBat prog.bpfc:4: drop now\fR). 
 .SS Matching Rules
 Conditional matching acts as a gatekeeper. If a packet fails a match rule, the eBPF program immediately jumps to the epilogue, allowing the packet to pass unmodified.
 .TP

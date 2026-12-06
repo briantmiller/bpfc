@@ -37,7 +37,7 @@ ok() {
 bad() {
 	local out rc
 	[ -n "$XDP_SWEEP_IF" ] && return
-	out=$("$BPFC" "$3" 2>&1); rc=$?
+	out=$("$BPFC" "${@:3}" 2>&1); rc=$?
 	if [ $rc -ne 0 ] && [ $rc -lt 128 ] && [[ "$out" == *"$2"* ]]; then test_pass "$1"
 	else test_fail "$1"; echo "    $3"; echo "    want exit 1-127 and '$2'; got exit $rc:"; echo "$out" | head -3 | sed 's/^/    /'; fi
 }
@@ -174,6 +174,40 @@ for pair in "==:eq" "!=:ne" "<:lt" ">:gt" "<=:le" ">=:ge"; do
 	same "CC-op-alias-val-$k"   "decl A 4; match val %A $a 5; drop; end-match" "decl A 4; match val %A $k 5; drop; end-match"
 	same "CC-op-alias-slice-$k" "get ip6-src S; if S[0:8] $a 0x20010db800000000; drop; end-if" "get ip6-src S; if S[0:8] $k 0x20010db800000000; drop; end-if"
 done
+# ---------------- extra words, comments, error locations ----------------
+# Extra words used to be ignored, so a missing ';' merged commands silently.
+bad CC-err-words-drop        "drop: unexpected 'now'"        "drop now"
+bad CC-err-words-set         "set ip-tos: unexpected '6'"    "set ip-tos 5 6"
+bad CC-err-words-get         "get ip-src: unexpected 'B'"    "get ip-src A B"
+bad CC-err-words-merged      "decl: unexpected 'set' and what follows (a missing ';' before it?)" "decl T 4 set val T 7"
+bad CC-err-words-calc        "calc add: unexpected '2'"      "decl V 4; calc add V 1 2"
+bad CC-err-words-calc-not    "calc not: unexpected '1'"      "decl V 4; calc not V 1"
+bad CC-err-words-if          "if: unexpected '2'"            "decl V 4; if V eq 1 2; drop; end-if"
+bad CC-err-words-match-val   "match val: unexpected '9'"     "decl V 4; match val %V eq 1 9; drop; end-match"
+bad CC-err-words-match-field "match ip-src: unexpected '10.0.0.2'" "match ip-src 10.0.0.1 10.0.0.2; drop; end-match"
+bad CC-err-words-set-map     "set map: unexpected 'x'"       "set map M 1 2 x"
+bad CC-err-words-get-bytes   "get bytes: unexpected 'x'"     "get bytes 0 4 V x"
+bad CC-err-words-decl        "decl: unexpected 'x'"          "decl V 4 x"
+bad CC-err-words-end         "end-match: unexpected 'x'"     "match tcp; drop; end-match x"
+bad CC-err-words-redirect    "redirect: unexpected 'x'"      "redirect lo egress x"
+bad CC-err-words-flow-key    "get flow-key: 'bogus'"         "get flow-key K bogus"
+bad CC-err-words-fib-two     "fib-lookup: '10.0.0.2' after the address 10.0.0.1" "fib-lookup 10.0.0.1 10.0.0.2"
+bad CC-err-words-too-few     "decl: missing words"           "decl"
+bad CC-err-words-too-few-set "set val: missing a word"       "set val V"
+ok  CC-words-debug-log       "debug-log hello there world"
+ok  CC-comment-hash          "match tcp; drop; end-match # done"
+ok  CC-comment-slashes       "match tcp; drop; end-match // done"
+ok  CC-comment-mid-line      "match tcp; # drop; end-match"
+# where the error is: file and line, also inside an include and a macro
+printf 'decl T 4;   # a comment\nset val T 7; // another\n# whole line\nset map M 0 %%T; drop now;\n' > loc.bpfc
+bad CC-err-location-file     "at loc.bpfc:4: drop now"       -f loc.bpfc
+printf 'decl T 4\nset val T 7\n' > nosemi.bpfc
+bad CC-err-location-nosemi   "at nosemi.bpfc:1: decl T 4 set val T 7" -f nosemi.bpfc
+printf 'define two;\n  decl A 4;\n  drop now;\nend-define;\n' > locinc.bpfc
+printf 'include locinc.bpfc;\ntwo;\n' > locmain.bpfc
+bad CC-err-location-macro    "locinc.bpfc:3: drop now"    -f locmain.bpfc
+bad CC-err-location-cmdline  "at <command line>:1: get ip-src A B" "get ip-src A B"
+bad CC-err-location-undef    "at <command line>:1: set map M 0 %NOPE" "set map M 0 %NOPE"
 bad CC-err-op-arrow      "Invalid match val operation =>" "decl A 4; if A => 3; drop; end-if"
 bad CC-err-op-single-eq  "Invalid match val operation ="  "decl A 4; if A = 3; drop; end-if"
 bad CC-err-slice-in-calc  "only supported in set val, if"     "decl A 4; calc add A %A[0:1]"
@@ -263,8 +297,8 @@ bad CC-err-decl-too-big     "at most 16"                          "decl V 32"
 bad CC-err-undefined-var    "Undefined variable 'NOPE'"           "set val NOPE 5"
 bad CC-err-calc-op          "Invalid math instruction frob"       "decl V 4; calc frob V 5"
 bad CC-err-match-val-op     "Invalid match val operation zz"      "decl V 4; if val V zz 1; drop; end-if"
-bad CC-err-after-terminal   "last command was terminal"           "match tcp; continue; set ip-tos 1"
-bad CC-err-terminal-twice   "last command was terminal"           "match tcp; drop; drop"
+bad CC-err-after-terminal   "after a terminal command"           "match tcp; continue; set ip-tos 1"
+bad CC-err-terminal-twice   "after a terminal command"           "match tcp; drop; drop"
 bad CC-err-stray-end-match  "end-match without an open match"     "end-match"
 bad CC-err-stray-end-if     "end-if without an open match"        "end-if"
 bad CC-err-stray-else       "else without an open match"          "else"
@@ -399,7 +433,7 @@ badx CC-err-no-program     "Usage:"
 # ---------------- coverage: commands and operand forms ----------------
 ok CC-get-l4-proto        "get l4-proto V"
 ok CC-get-frag-off        "get frag-off V"
-bad CC-err-get-l4-proto   "get l4-proto <VAR>"           "get l4-proto V W"
+bad CC-err-get-l4-proto   "get l4-proto: unexpected 'W'"           "get l4-proto V W"
 # 8-byte variables (64-bit loads and stores) and variables as operands
 ok CC-get-tcp-seq-8 "decl V 8; get tcp-seq V"
 for f in ip-src ip-dst skb-mark ip-tos tcp-dst; do
@@ -449,7 +483,7 @@ bad CC-err-set-bytes-len  "set bytes length must be 1, 2, 4, or 8" "set bytes 14
 bad CC-err-set-bytes-vlen "set bytes length must be 1, 2, 4, or 8" "decl V 4; set bytes 14 3 %V"
 bad CC-err-get-bytes-vlen "get bytes length must be 1, 2, 4, or 8" "decl O 4; get bytes %O 3 V"
 bad CC-err-loop-reg       "without a preceding 'start-loop'" "loop-reg"
-bad CC-err-else-args      "Usage: else"                  "else 5"
+bad CC-err-else-args      "else: unexpected '5'"                  "else 5"
 bad CC-err-get-skb-cb     "skb-cb index must be between 0 and 4" "get skb-cb 9 V"
 bad CC-err-match-skb-cb   "skb-cb index must be between 0 and 4" "match skb-cb 9 5"
 bad CC-err-too-many-insns "program exceeds"              "repeat 3000; set ip-tos 1; end-repeat"
