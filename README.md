@@ -688,7 +688,7 @@ match icmp; \
 		decl FLOW_KEY 8; \
 		get ip-src IP_SRC; \
 		get ip-dst FLOW_KEY; \
-		calc bswap FLOW_KEY; \
+		calc lsh FLOW_KEY 32; \
 		get bytes 38 2 ICMP_IDENT; \
 		calc or FLOW_KEY %ICMP_IDENT; \
 		set map ICMP_NAT %FLOW_KEY %IP_SRC; \
@@ -701,7 +701,7 @@ match icmp; \
 		decl FLOW_KEY 8; \
 		get bytes 38 2 ICMP_IDENT; \
 		get ip-src FLOW_KEY; \
-		calc bswap FLOW_KEY; \
+		calc lsh FLOW_KEY 32; \
 		calc or FLOW_KEY %ICMP_IDENT; \
 		get map ICMP_NAT %FLOW_KEY IP_DST; \
 		set ip-dst %IP_DST"
@@ -716,7 +716,7 @@ match tcp; \
 		decl FLOW_KEY 8; \
 		decl TCP_SRC 4; \
 		get ip-dst FLOW_KEY; \
-		calc bswap FLOW_KEY; \
+		calc lsh FLOW_KEY 32; \
 		get ip-src IP_SRC; \
 		get tcp-src TCP_SRC; \
 		calc lsh TCP_SRC 16; \
@@ -734,7 +734,7 @@ match tcp; \
 	decl TCP_DST 4; \
 	get tcp-dst TCP_DST; \
 	get ip-src FLOW_KEY; \
-	calc bswap FLOW_KEY; \
+	calc lsh FLOW_KEY 32; \
 	calc lsh TCP_DST 16; \
 	get tcp-src TCP_SRC; \
 	calc or FLOW_KEY %TCP_DST; \
@@ -752,7 +752,7 @@ match udp; \
 	get ip-dst FLOW_KEY; \
 	get ip-src IP_SRC; \
 	get udp-src UDP_SRC; \
-	calc bswap FLOW_KEY; \
+	calc lsh FLOW_KEY 32; \
 	calc or FLOW_KEY %UDP_SRC; \
 	set map UDP_NAT %FLOW_KEY %IP_SRC; \
 	set ip-src 10.0.0.30"
@@ -763,7 +763,7 @@ match udp; \
 	decl FLOW_KEY 8; \
 	get ip-src FLOW_KEY; \
 	get udp-dst UDP_DST; \
-	calc bswap FLOW_KEY; \
+	calc lsh FLOW_KEY 32; \
 	calc or FLOW_KEY %UDP_DST; \
 	get map UDP_NAT %FLOW_KEY IP_DST; \
 	set ip-dst %IP_DST"

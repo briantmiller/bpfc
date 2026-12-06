@@ -183,6 +183,8 @@ Supported fields: \fBsrc-mac\fR, \fBdst-mac\fR, \fBeth-proto\fR, \fBeth-vlan\fR,
 .TQ
 .BI "get dev-type " VAR
 The device type and kind of the \fB\-i\fR interface (\fBskb->dev->type\fR, which a TC program cannot read). They are looked up when compiling, so the match costs nothing: its block is entered always or never. Without \fB\-i\fR, give \fB\-s IFTYPE=\fIn\fR and \fB\-s IFKIND=\fIkind\fR.
+.SS Variables and Byte Order
+A variable holds a number in host byte order, of 1, 2, 4 or 8 bytes. \fBdecl\fR creates one; \fBget\fR creates one of the field's size if it does not exist yet. Commands convert at the packet, so a program never converts: \fBget\fR, \fBget bytes\fR, \fBtransport\fR, \fBfib-lookup\fR, \fBcalc-csum\fR, \fBpack\fR and \fBhash\fR give numbers; \fBset\fR, \fBset bytes\fR and the push/encap commands write them in network order; \fBmatch\fR compares them. \fBget tcp-dst P\fR stores 443 and \fBget bytes 26 4 A\fR stores 0x0a000001 for 10.0.0.1. A variable wider than its field holds the same number; one narrower than the field is an error. Map keys and values are 64-bit numbers, as \fB\-r\fR and \fB\-w\fR show them. Two kinds of variable hold bytes instead of a number: a 16-byte variable holds an IPv6 address in packet order, and a MAC (\fBget src-mac\fR, \fBFIB_SMAC\fR, \fBFIB_DMAC\fR) is its 6 packet bytes in an 8-byte variable. Use those with the commands that take an address, not with \fBcalc\fR, \fBset val\fR or comparisons.
 .SS Preprocessor
 These are expanded before compilation; \fB\-E\fR shows the result. A program that uses none of them and no \fB$\fR is compiled exactly as written.
 .TP
@@ -419,10 +421,8 @@ Remove \fIlen\fR bytes (a multiple of 4, 4\-56) after the Ethernet header and se
 .BI "get cpu " "VAR"
 The number of the CPU running the program, for per-CPU state in ordinary maps.
 .TP
-.BI "calc hton " "VAR [bits]"
-.TQ
-.BI "calc ntoh " "VAR [bits]"
-Convert between host and network byte order. \fBget bytes\fR returns host order and \fBset bytes\fR with a variable writes it as stored, so convert before writing.
+.BI "calc bswap " "VAR [bits]"
+Reverse the byte order of \fIVAR\fR (16, 32 or 64 bits; by default its size). Packet fields never need it (see \fBVariables and Byte Order\fR); it is for data that really is byte-reversed. \fBcalc hton\fR and \fBcalc ntoh\fR were removed and are now errors: since every command converts at the packet, a leftover \fBhton\fR would swap a value twice.
 .SS Advanced Actions
 .TP
 .BI "add-bytes " "offset hex_string"

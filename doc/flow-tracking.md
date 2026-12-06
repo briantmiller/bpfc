@@ -188,7 +188,7 @@ TCP key like this:
 decl FLOW_KEY 8;
 decl TCP_SRC 4;
 get ip-dst FLOW_KEY;
-calc bswap FLOW_KEY;
+calc lsh FLOW_KEY 32;
 get ip-src IP_SRC;
 get tcp-src TCP_SRC;
 calc lsh TCP_SRC 16;
@@ -197,10 +197,12 @@ calc or FLOW_KEY %TCP_SRC;
 calc or FLOW_KEY %TCP_DST;
 ```
 
-It works, but it is hard to read, and it hides a flaw: after the byte swap
-the address sits in the same low 32 bits as the two ports, so `calc or`
-mixes them, and different flows can get the same key. With `pack` the same
-key is one line, each field in its own bits:
+It works, but it is hard to read: the layout (address in the top 32 bits,
+the inside port in bits 16-31, the remote port in bits 0-15) is only in the
+shifts, and one wrong shift makes different flows share a key. Earlier
+versions of this example did exactly that: they byte-swapped the address
+into the low bits, where `calc or` mixed it with the ports. With `pack` the
+same key is one line, each field in its own bits:
 
 ```
 pack K reverse ip-src src-port dst-port;     # remote address, remote port, our port: 64 bits, exact
@@ -552,7 +554,7 @@ match icmp; \
 		decl FLOW_KEY 8; \
 		get ip-src IP_SRC; \
 		get ip-dst FLOW_KEY; \
-		calc bswap FLOW_KEY; \
+		calc lsh FLOW_KEY 32; \
 		get bytes 38 2 ICMP_IDENT; \
 		calc or FLOW_KEY %ICMP_IDENT; \
 		set map ICMP_NAT %FLOW_KEY %IP_SRC; \
@@ -565,7 +567,7 @@ match icmp; \
 		decl FLOW_KEY 8; \
 		get bytes 38 2 ICMP_IDENT; \
 		get ip-src FLOW_KEY; \
-		calc bswap FLOW_KEY; \
+		calc lsh FLOW_KEY 32; \
 		calc or FLOW_KEY %ICMP_IDENT; \
 		get map ICMP_NAT %FLOW_KEY IP_DST; \
 		set ip-dst %IP_DST"
@@ -581,7 +583,7 @@ match tcp; \
 		decl FLOW_KEY 8; \
 		decl TCP_SRC 4; \
 		get ip-dst FLOW_KEY; \
-		calc bswap FLOW_KEY; \
+		calc lsh FLOW_KEY 32; \
 		get ip-src IP_SRC; \
 		get tcp-src TCP_SRC; \
 		calc lsh TCP_SRC 16; \
@@ -599,7 +601,7 @@ match tcp; \
 	decl TCP_DST 4; \
 	get tcp-dst TCP_DST; \
 	get ip-src FLOW_KEY; \
-	calc bswap FLOW_KEY; \
+	calc lsh FLOW_KEY 32; \
 	calc lsh TCP_DST 16; \
 	get tcp-src TCP_SRC; \
 	calc or FLOW_KEY %TCP_DST; \
@@ -618,7 +620,7 @@ match udp; \
 	get ip-dst FLOW_KEY; \
 	get ip-src IP_SRC; \
 	get udp-src UDP_SRC; \
-	calc bswap FLOW_KEY; \
+	calc lsh FLOW_KEY 32; \
 	calc or FLOW_KEY %UDP_SRC; \
 	set map UDP_NAT %FLOW_KEY %IP_SRC; \
 	set ip-src 10.0.0.30"
@@ -629,16 +631,18 @@ match udp; \
 	decl FLOW_KEY 8; \
 	get ip-src FLOW_KEY; \
 	get udp-dst UDP_DST; \
-	calc bswap FLOW_KEY; \
+	calc lsh FLOW_KEY 32; \
 	calc or FLOW_KEY %UDP_DST; \
 	get map UDP_NAT %FLOW_KEY IP_DST; \
 	set ip-dst %IP_DST"
 ```
 
-It works, but the keys are fragile: the ICMP key ORs the 16-bit identifier
-into the same bits as the address, and the TCP and UDP keys OR the ports into
-the address, so different flows can share a key. Nothing tells two inside
-hosts apart either.
+It works: each key has the remote address in its top 32 bits and the ports
+(or the ICMP identifier) below it. But the layout is only in the shifts, and
+nothing tells two inside hosts apart that use the same source port to the
+same server: the reply goes to the one that sent last. (Earlier versions
+byte-swapped the address into the low bits, where the ports were ORed into
+it.)
 
 **With pack: the same NAT, exact keys.** One file for both hooks
 (`$HOOK` picks the half), and each key is one line with each field in its own

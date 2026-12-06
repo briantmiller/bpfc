@@ -22,14 +22,45 @@ This is the full reference for the bpfc language. The [README](../README.md#lang
 
 A program is a list of commands separated by semicolons. On the command line it is one quoted string; in a file (`-f`, or a file bpfcd manages) you can put one command per line, several per line, or both, and `#` starts a comment that runs to the end of the line. Indentation is free.
 
-Variables (`%NAME` when read) live on the 512-byte eBPF stack. They hold values in host byte order, so `calc` works on them directly, and `get`/`set`/`match` convert to and from the packet's network order.
+Variables (`%NAME` when read) live on the 512-byte eBPF stack. A variable holds a number in host byte order: commands convert when they read or write the packet, so a program never converts (see [Variables and byte order](#variables-and-byte-order)).
 
 A `match` (or `if`) opens a block, and `end-match` (or `end-if`) closes it. Commands inside run only when the condition holds; blocks nest. When the program reaches its end, the packet goes on to the next filter, as if by `continue`.
 
 ## Variables
-* `decl <VAR> <size>` - Create a new variable of `<size>` bytes (1, 2, 4, 8 or 16). A 16-byte variable holds an IPv6 address in network byte order, for `get`, `set` and `match` of `ip6-src`/`ip6-dst`.
+* `decl <VAR> <size>` - Create a new variable of `<size>` bytes (1, 2, 4, 8 or 16). A 16-byte variable holds an IPv6 address (its packet bytes), for `get`, `set` and `match` of `ip6-src`/`ip6-dst`.
 * `set val <VAR> <%VAR | int>` - Set variable to integer value or value from another variable
 * `free <VAR>` - Free `VAR` from the stack, making space available for later variables.
+
+### Variables and byte order
+A variable holds a **number**, in host byte order: 443, 0x0800, 10.0.0.1 as 0x0a000001. Packets carry numbers in network byte order (high byte first). bpfc converts at the packet, in both directions, so you can rely on every variable being a plain number and never convert it yourself.
+
+How a variable gets its value:
+
+| Command | What the variable holds |
+|---|---|
+| `get <field> V` | the field's value: `get tcp-dst P` gives 443, `get ip-src A` 0x0a000001, `get eth-proto E` 0x0800, `get mpls-label L` the label |
+| `get bytes <off> <len> V` | the number the bytes spell, high byte first: bytes `0a 00 00 01` give 0x0a000001 |
+| `set val V <n \| %W>` | the number given |
+| `calc <op> V ...`, `calc-map ... OLD` | the result |
+| `get map M <key> V` | the 64-bit map value, as `bpfc -r` prints it |
+| `transport`, `fib-lookup`, `calc-csum`, `pack`, `hash`, `unpack`, `get time\|cpu\|random\|skb-*` | numbers (`%FIB_IP_DST` and `%FIB_IFINDEX` too) |
+
+And how the packet gets it back:
+
+| Command | What is written or compared |
+|---|---|
+| `set <field> <n \| %V>` | the number, in network order (`set tcp-dst %P` with P = 443 writes `01 bb`) |
+| `set bytes <off> <len> <n \| %V>` | the number, high byte first: `get bytes 26 4 A; set bytes 30 4 %A` copies four bytes as they are |
+| `match <field> <n \| %V>`, `match val`, `if` | numbers, so `get tcp-dst P; if P eq 443` and `match tcp-dst %P` agree |
+| `set map`, `pack`/`hash` keys, `count` | 64-bit numbers, the same ones `bpfc -r`/`-w`/`-K`/`-H` show and take |
+
+**Sizes.** `get` creates a variable of the field's size when it does not exist yet. A variable declared wider than the field holds the same number (`decl P 4; get tcp-dst P` gives 443, not 443 << 16); one narrower than the field is an error. `set <field>` writes the field's width of the number. `set val` and `calc` wrap at the variable's size, like C integers (`decl B 1; set val B 300` holds 44), and comparisons are unsigned.
+
+**The exceptions hold bytes, not numbers:**
+* A **16-byte variable** holds an IPv6 address as its 16 packet bytes, for `get`/`set`/`match` of `ip6-src`/`ip6-dst`. It is not a number: don't use it with `calc`, `set val` or comparisons.
+* A **MAC** (`get src-mac`/`dst-mac`/`arp-sha`/`arp-tha`, `%FIB_SMAC`, `%FIB_DMAC`) is its 6 packet bytes in an 8-byte variable, for `set` of a MAC field and `push-eth`. Printed or compared as a number it reads byte-reversed (`get src-mac` of 02:66:77:88:99:aa holds 0xaa9988776602), so don't build it with `set val` or compare it with `if`. `pack K src-mac` gives the MAC as a 48-bit number (0x0266778899aa) when you need one in a key.
+
+**No byte-order conversion.** `calc hton` and `calc ntoh` were removed and are compile errors: every command above already converts, so a leftover `hton` would swap a value twice. `calc bswap <VAR> <bits>` is still there for data that really is byte-reversed (a little-endian field in a payload, say).
 
 **Stack layout.** The 512-byte stack holds 128 bytes of fixed scratch used inside single instructions, then one 8-byte slot per variable (two for a 16-byte one), as many as the program declares, up to 48 slots. Instructions that need more scratch (`fib-lookup`: 72 bytes, `push-eth`: 32, the byte-insertion and deletion commands) take it below the variables and give it back when they finish. `xor-packet` and the TCP/UDP checksums stage packet data in chunks of up to 256 bytes: with more than 16 variables the chunks get smaller (down to 8 and 4 bytes), which works the same but costs more verifier instructions. The variables `fib-lookup` adds (`FIB_RESULT`, `FIB_SMAC`, `FIB_DMAC`, `FIB_IP_DST`, `FIB_IFINDEX`) count as five. If something does not fit, bpfc says which instruction needs how much; `free` variables you no longer need.
 
@@ -73,7 +104,7 @@ Fields support extraction (`get <field> <VAR>`), assignment (`set <field> <val |
 * **Offsets and lengths (IPv4, any IHL; `get` only):** `l4-off` (offset of the TCP/UDP/... header in the frame), `payload-off` (TCP: after the options, UDP: after 8 bytes), `payload-len` (from the IP total length, so Ethernet padding is not counted). Use them with variable offsets: `get bytes %OFF 4 V`.
 * **Flow key (`get` only):** `flow-key [reverse | symmetric]` - the same as `hash VAR 64 [reverse | symmetric] ip-src ip-dst ip-proto src-port dst-port` (below): a 64-bit hash of the IPv4 addresses, protocol and TCP/UDP/SCTP ports (never 0; 0 for non-IPv4; ports 0 for fragments). `reverse` is the key of the opposite direction, so a returning ACK finds its data flow's map entry; `symmetric` is the same key for both directions. (Its values changed when `hash` was added: maps keyed by it start new entries after an upgrade.)
 * **Any-protocol fields (`get`, `set` ports):** `src-port`, `dst-port` (TCP, UDP or SCTP; 0 for other protocols and fragments; `set` rewrites TCP or UDP with the checksum), `dscp`, `ecn` (`set` keeps the other bits of the TOS byte; names above), `ip-ttl`, `icmp-type`, `icmp-code`, `icmp-id` (`get` only; `icmp-id` for echo requests and replies), `l4-proto` (`get` only: the transport protocol, for IPv6 after the extension headers) and `frag-off` (`get` only: the fragment offset, 0 when the packet is not a later fragment).
-* **Generic:** `bytes <offset | %VAR> <length>` - with a variable offset the bytes are read with `bpf_skb_load_bytes` (0 if outside the packet) and written with `bpf_skb_store_bytes` (nothing written if outside). Lengths 1, 2, 4 and 8. Both directions use network byte order for the packet: `get bytes` gives the number the bytes spell (high byte first), and `set bytes` writes a number that way, from a constant or a variable alike, so a value read with `get bytes` goes back unchanged (`get bytes 26 4 A; set bytes 30 4 %A` copies four bytes). No `calc hton` before `set bytes`. (Before this, `set bytes` wrote a variable in host byte order, so programs turned it around with `calc hton` first; take those `calc hton`s out.)
+* **Generic:** `bytes <offset | %VAR> <length>` - with a variable offset the bytes are read with `bpf_skb_load_bytes` (0 if outside the packet) and written with `bpf_skb_store_bytes` (nothing written if outside). Lengths 1, 2, 4 and 8. Both directions use network byte order for the packet: `get bytes` gives the number the bytes spell (high byte first), and `set bytes` writes a number that way, from a constant or a variable alike, so a value read with `get bytes` goes back unchanged (`get bytes 26 4 A; set bytes 30 4 %A` copies four bytes). (Before 5bfe81c, `set bytes` wrote a variable in host byte order and programs used `calc hton` first; `calc hton` is now an error, so take those out.)
 
 ## Context Metadata (`__sk_buff`)
 * `len` - Packet length (`u32`).
@@ -97,8 +128,7 @@ Performs mathematically-safe eBPF operations on standard 32/64-bit variables.
 * `calc <op> <DST_VAR> <val | %SRC_VAR>`
 * Operators: `add`, `sub`, `mul`, `div`, `or`, `and`, `lsh`, `rsh`, `mod`, `xor`
 * `calc not <VAR>` - Unary bitwise inversion.
-* `calc bswap <VAR> <bits>` - Flips byte order (16, 32, or 64 bits).
-* `calc hton <VAR> [bits]` / `calc ntoh <VAR> [bits]` - Host/network byte order. `get bytes` reads a number (host order) and `set bytes` writes one in network order, a variable as well as a constant, so `get bytes A N V; set bytes B N %V` copies the bytes as they are; `hton` is for map keys and values, not for `set bytes`.
+* `calc bswap <VAR> [bits]` - Reverses the byte order (16, 32 or 64 bits; by default the variable's size). Packet fields never need it ([Variables and byte order](#variables-and-byte-order)); it is for data that really is byte-reversed. `calc hton` and `calc ntoh` were removed.
 
 ## eBPF Maps (State Tracking)
 Allows persistent data storage across packets and network interfaces.

@@ -657,7 +657,7 @@ New general-purpose instructions:
 - `xor-packet[-keyed]` and `zero-buffer[-keyed]`
 - sized `buffer-map` / `shared-buffer-map`
 - `calc-csum`, `insert-l2`, `remove-l2`, `strip-l2`
-- `get cpu`, `calc hton/ntoh`
+- `get cpu`, `calc hton/ntoh` (hton/ntoh since removed: variables are always host order)
 - `array-map NAME entries` (64-bit values, keys 0..entries-1, never evicted;
   works with `get map`, `set map`, `calc-map`, `bpfc -r` and `-w`)
 - declarations that state sizes replace a pinned map of other sizes

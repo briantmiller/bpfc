@@ -6115,8 +6115,8 @@ void compile_get_cpu(const char *var) {
  * calc-csum <tcp|udp> <VAR> [l3_offset [max_len]]
  *   Computes the correct checksum without changing the packet (the value in
  *   the checksum field is left out of the sum) and stores it in VAR as a
- *   2-byte number in host order, like "get bytes": use "calc hton VAR 16"
- *   before "set bytes". VAR is 0 if the headers are inconsistent.
+ *   2-byte number in host order, like "get bytes", so "set bytes <off> 2 %VAR"
+ *   writes it as it is. VAR is 0 if the headers are inconsistent.
  * The IPv4 header starts at l3_offset (default 14). Any IHL, any length up
  * to max_len bytes of IP packet (default 9000; a smaller limit makes the
  * program cheaper to verify); the length comes from the IP header, so Ethernet padding
@@ -7268,7 +7268,7 @@ void help(const char *arg0) {
 	"remove-l2 <len> [ethertype]"		,"remove len bytes after the Ethernet header (IPv4/IPv6 packets; skb->protocol unchanged)",
 	"strip-l2 <len> <ethertype>"		,"remove len bytes (multiple of 4) after the Ethernet header and set the EtherType, any protocol",
 	"get cpu <VAR>"				,"number of the CPU running the program",
-	"calc hton|ntoh <VAR> [bits]"		,"convert VAR between host and network byte order (hton before set bytes %VAR; get bytes already gives host order)",
+	"calc bswap <VAR> [bits]"		,"reverse the byte order of VAR (16, 32 or 64 bits; default its size). Not needed for packet fields: variables are host order and get/set/match convert",
 	"Preprocessor"				,"expanded before compiling; bpfc -E prints the result",
 	"  const <NAME> <value>"		,"define $NAME (a number, expression or text); -s NAME=VALUE overrides it",
 	"  define <NAME> [P ...] ... end-define","macro used as 'NAME arg ...'; $P in the body, $UNIQUE differs per use",
@@ -10531,8 +10531,16 @@ static int process_cmd_1(char *cmd, const char *dir) {
 	    else if (strcmp(f,"xor")==0) opcode = BPF_XOR;
             if (opcode >= 0 && a2 && a3) compile_math(opcode, a2, a3);
             else if (strcmp(f,"not")==0) compile_math_not(a2);
-            else if (strcmp(f,"bswap")==0 || strcmp(f,"hton")==0 || strcmp(f,"ntoh")==0)
+            else if (strcmp(f,"bswap")==0)
                 compile_math_bswap(a2, a3 ? atoi(a3) : get_var_size(a2)*8);
+            else if (strcmp(f,"hton")==0 || strcmp(f,"ntoh")==0) {
+                /* removed: every command converts at the packet, so a
+                 * leftover hton would now swap a value twice */
+                fprintf(stderr, "Error: calc %s was removed: variables are always in host byte order and "
+                        "get, set, match and set bytes convert for you. For a field that really is "
+                        "byte-reversed, use calc bswap <VAR> <bits>.\n", f);
+                return 1;
+            }
 	    else {
                  fprintf(stderr, "Error: Invalid math instruction %s\n",f);
 		 return 1;

@@ -112,8 +112,11 @@ for op in add sub mul div and or xor lsh rsh mod; do
 done
 ok CC-calc-not   "decl V 4; calc not V"
 ok CC-calc-bswap "decl V 4; calc bswap V 32"
-ok CC-calc-hton  "decl V 4; calc hton V 16"
-ok CC-calc-ntoh  "decl V 8; calc ntoh V 64"
+ok CC-calc-bswap-default "decl V 2; calc bswap V"
+# hton/ntoh were removed: variables are always host order and every command
+# converts at the packet, so a leftover hton would swap a value twice
+bad CC-err-calc-hton "calc hton was removed" "decl V 4; calc hton V 16"
+bad CC-err-calc-ntoh "calc ntoh was removed" "decl V 8; calc ntoh V 64"
 
 # ---------------- terminals and control flow ----------------
 for c in drop continue accept reclassify "redirect lo" "redirect lo ingress" "redirect-neigh lo"; do
