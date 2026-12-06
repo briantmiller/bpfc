@@ -169,4 +169,10 @@ val VAL-cmp-field-slice   'decl P 8; set val P 0x99993344; match tcp-dst %P[-2:]
 val VAL-cmp-field-whole   'decl P 8; set val P 0x99993344; match tcp-dst %P; set map VAL 0 1; end-match' $TCP4 0 none
 val VAL-cmp-seq           'get tcp-seq S; decl T 8; set val T %S; calc add T 5; if S[0:4] seq-lt %T; set map VAL 0 1; end-if' $TCP4 0 1
 
+echo "comparison operators as symbols"
+val VAL-op-ip6-two-step   'const HI 0x20010db800000000; const LO 1; get ip6-src S; match S[0:8] == $HI; match S[8:] == $LO; set map VAL 0 1; end-match; end-match' $IP6 0 1
+val VAL-op-ne             'get ip-src A; if A != 0x0a010203; set map VAL 0 1; end-if' $TCP4 0 none
+val VAL-op-lt-gt          'get tcp-dst P; if P > 0x3343; if P < 0x3345; set map VAL 0 1; end-if; end-if' $TCP4 0 1
+val VAL-op-le-ge          'get tcp-dst P; if P >= 0x3344; if P <= 0x3344; set map VAL 0 1; end-if; end-if' $TCP4 0 1
+
 tests_exit

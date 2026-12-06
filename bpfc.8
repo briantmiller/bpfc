@@ -329,6 +329,9 @@ A variable offset reads with \fBbpf_skb_load_bytes\fR (0 outside the packet) and
 .BI "get|match gso\-segs " "VAR|value"
 The number of segments in a GSO/GRO packet (\fBskb->gso_segs\fR); 0 or 1 for an ordinary packet.
 .TP
+\fBif\fR \fIA op B\fR
+Unsigned comparison of two numbers (variables, slices, constants or MACs): \fBeq\fR or \fB==\fR, \fBne\fR or \fB!=\fR, \fBlt\fR or \fB<\fR, \fBgt\fR or \fB>\fR, \fBle\fR or \fB<=\fR, \fBge\fR or \fB>=\fR. \fBmatch val\fR \fI%A op B\fR is the same.
+.TP
 \fBif\fR \fIA\fR \fBseq-lt\fR|\fBseq-le\fR|\fBseq-gt\fR|\fBseq-ge\fR \fIB\fR
 Serial-number comparison of 32-bit wrapping counters (TCP sequence numbers).
 .TP

@@ -100,7 +100,7 @@ And how the packet gets it back:
 
 ## Branching & Control Flow
 * `match|if <field> <value>` - Opens a conditional block. If the packet field does not match the value, execution jumps past the block.
-* `match|if val %VAR <op> <val | %VAR>`, or the short form `if <VAR> <op> <val | %VAR>` - Compares variables (or [byte slices](#parts-of-a-variable) of them: `if S[0:8] eq %D[0:8]`) logically (`lt`, `gt`, `le`, `ge`, `eq`, `ne`). `seq-lt`, `seq-le`, `seq-gt`, `seq-ge` compare 32-bit wrapping counters such as TCP sequence numbers (serial-number order, RFC 1982: A is before B when `(int32)(A - B) < 0`), valid while the two are less than 2^31 apart.
+* `match|if val %VAR <op> <val | %VAR>`, or the short form `if <VAR> <op> <val | %VAR>` - Compares variables (or [byte slices](#parts-of-a-variable) of them: `if S[0:8] eq %D[0:8]`) logically: `eq` or `==`, `ne` or `!=`, `lt` or `<`, `gt` or `>`, `le` or `<=`, `ge` or `>=` (unsigned). `seq-lt`, `seq-le`, `seq-gt`, `seq-ge` compare 32-bit wrapping counters such as TCP sequence numbers (serial-number order, RFC 1982: A is before B when `(int32)(A - B) < 0`), valid while the two are less than 2^31 apart.
 * `else` - Inverse of match/if criteria.
 * `end-match|end-if` - Closes the most recent conditional `match` block.
 

@@ -167,6 +167,15 @@ bad CC-err-slice-cmp-16    "a 16-byte variable is not a number" "get ip6-src S; 
 bad CC-err-slice-cmp-index "index outside the variable"    "decl A 4; if A[4] eq 1; drop; end-if"
 bad CC-err-slice-cmp-num   "not a number or MAC"           "decl A 4; if A[0] eq abc; drop; end-if"
 bad CC-err-slice-in-map    "only supported in set val, if" "decl A 4; set map M %A[0:1] 1"
+# ==, !=, <, >, <=, >= are eq, ne, lt, gt, le, ge: the same bytecode
+for pair in "==:eq" "!=:ne" "<:lt" ">:gt" "<=:le" ">=:ge"; do
+	a=${pair%%:*}; k=${pair#*:}
+	same "CC-op-alias-$k"       "decl A 4; decl B 8; if A $a %B; drop; end-if" "decl A 4; decl B 8; if A $k %B; drop; end-if"
+	same "CC-op-alias-val-$k"   "decl A 4; match val %A $a 5; drop; end-match" "decl A 4; match val %A $k 5; drop; end-match"
+	same "CC-op-alias-slice-$k" "get ip6-src S; if S[0:8] $a 0x20010db800000000; drop; end-if" "get ip6-src S; if S[0:8] $k 0x20010db800000000; drop; end-if"
+done
+bad CC-err-op-arrow      "Invalid match val operation =>" "decl A 4; if A => 3; drop; end-if"
+bad CC-err-op-single-eq  "Invalid match val operation ="  "decl A 4; if A = 3; drop; end-if"
 bad CC-err-slice-in-calc  "only supported in set val, if"     "decl A 4; calc add A %A[0:1]"
 bad CC-err-slice-in-get   "only read by set val, if"     "get ip-src A[0:2]"
 bad CC-err-mac-narrow     "a MAC needs a 6- or 8-byte"    "decl M 4; get src-mac M"

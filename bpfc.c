@@ -2619,6 +2619,14 @@ static const char *static_hex(uint64_t v) {
     return b;
 }
 
+/* ==, !=, <, >, <=, >= for eq, ne, lt, gt, le, ge; anything else as it is */
+static const char *canon_cmp_op(const char *op) {
+    static const char *alias[][2] = { {"==", "eq"}, {"!=", "ne"}, {"<", "lt"}, {">", "gt"}, {"<=", "le"}, {">=", "ge"} };
+    for (unsigned i = 0; i < sizeof(alias) / sizeof(alias[0]); i++)
+        if (!strcmp(op, alias[i][0])) return alias[i][1];
+    return op;
+}
+
 static void compile_match_slice(const char *var1_name, const char *op, const char *var2_or_val);
 static int slice_operand(const char *v);
 
@@ -7597,7 +7605,7 @@ void help(const char *arg0) {
 	"set <field> <INT|0x00|%VAR>"		,"set specified field to integer, hex value or value stored in variable VAR",
 	"set val <VAR>[a:b] <n|MAC|%VAR[a:b]>"	,"set a variable, or bytes a..b-1 of it (byte 0 highest, -1 the last), from a number, a MAC or (bytes of) a variable",
 	"get <field> <VAR>"			,"get specified field and store into VAR",
-	"if <VAR>[a:b] <op> <VAL|MAC|%VAR[a:b]>"	,"conditional branch; operators: lt gt le ge eq ne (unsigned); [a:b] compares bytes a..b-1 (at most 8)",
+	"if <VAR>[a:b] <op> <VAL|MAC|%VAR[a:b]>"	,"conditional branch; operators: eq == ne != lt < gt > le <= ge >= (unsigned), seq-lt..seq-ge; [a:b] compares bytes a..b-1 (at most 8)",
 	"else"					,"begin false branch of the current if block",
 	"end-if"				,"close the current if or if/else block",
 	"match <field> <INT|0x00|%VAR>"		,"conditional, check if field equals value or variable, if so continue execution",
@@ -10927,18 +10935,20 @@ static int process_cmd_1(char *cmd, const char *dir) {
                 compile_match_core(L4OFF(13), 1, flags_mask, flags_mask, NULL);
             }
 	    else if (strcmp(f, "val") == 0 && t > 4) {
+		 tok[3] = (char *)canon_cmp_op(tok[3]);
 		 if (strcmp(tok[3],"gt") && strcmp(tok[3],"ge") && strcmp(tok[3],"lt") && strcmp(tok[3],"le") && strcmp(tok[3],"eq") && strcmp(tok[3],"ne") &&
 		     strcmp(tok[3],"seq-lt") && strcmp(tok[3],"seq-le") && strcmp(tok[3],"seq-gt") && strcmp(tok[3],"seq-ge")) {
-                     fprintf(stderr, "Error: Invalid match val operation %s (gt, ge, lt, le, eq, ne, seq-lt, seq-le, seq-gt or seq-ge)\n", tok[3]);
+                     fprintf(stderr, "Error: Invalid match val operation %s (eq ==, ne !=, lt <, gt >, le <=, ge >=, seq-lt, seq-le, seq-gt or seq-ge)\n", tok[3]);
                      return 1;
 		 }
                 // Syntax: match val %VAR1 <op> <VAR2_OR_VAL>
                 compile_match_var(tok[2], tok[3], tok[4]);
             }
 	    else if (t > 3) {
+                tok[2] = (char *)canon_cmp_op(tok[2]);
                 if (strcmp(tok[2],"gt") && strcmp(tok[2],"ge") && strcmp(tok[2],"lt") && strcmp(tok[2],"le") && strcmp(tok[2],"eq") && strcmp(tok[2],"ne") &&
                     strcmp(tok[2],"seq-lt") && strcmp(tok[2],"seq-le") && strcmp(tok[2],"seq-gt") && strcmp(tok[2],"seq-ge")) {
-                    fprintf(stderr, "Error: Invalid match val operation %s (gt, ge, lt, le, eq, ne, seq-lt, seq-le, seq-gt or seq-ge)\n", tok[2]);
+                    fprintf(stderr, "Error: Invalid match val operation %s (eq ==, ne !=, lt <, gt >, le <=, ge >=, seq-lt, seq-le, seq-gt or seq-ge)\n", tok[2]);
 		    return 1;
 		}
                 compile_match_var(f, tok[2], tok[3]);
