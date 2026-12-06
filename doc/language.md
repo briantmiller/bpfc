@@ -79,7 +79,20 @@ And how the packet gets it back:
 * A MAC variable (`get src-mac M`, `decl M 6`) is 6 bytes wide: `%M[0:3]` is the OUI, `%M[-3:]` the device part.
 * A 16-byte variable is its 16 address bytes: `%S[0:8]` is the /64 prefix, `%S[-8:]` the interface ID, and `set val S[8:16] %T[8:16]` copies 8 bytes between addresses (up to 16 between two 16-byte variables).
 * Errors when compiling: an index outside the variable, an empty slice (`[2:2]`), more than 8 bytes into a number, slices of different lengths, a value that does not fit, and a variable as an index (`%A[%I:2]`; use `$(...)`).
-* Only `set val` takes slices: elsewhere, copy the bytes into a variable first (`set val B %A[0:2]; if B eq 0x0a01`).
+* `if`, `match val` and `match <field> %VAR` compare slices too, as numbers at 64 bits: `if A[0] eq 10`, `if A[3] lt %D[3]`, `match tcp-dst %P[-2:]`. At most 8 bytes at a time, so an IPv6 address takes two:
+
+  ```
+  const NET 0x20010db800000000;          # 2001:db8::/64
+  const HOST 0x1;                        # ::1
+  get ip6-src S;
+  match S[0:8] eq $NET;
+      match S[8:] eq $HOST;
+          drop;
+      end-match;
+  end-match;
+  ```
+  (`match ip6-src 2001:db8::1` does the same for a constant address; slices let you compare halves, prefixes or two variables.) A constant must fit in the slice (`if S[0:1] eq 256` is an error).
+* Other commands don't take slices: copy the bytes into a variable first (`set val B %A[0:2]; set map M %B 1`). Only `set val` writes into a slice.
 
 **No byte-order conversion.** `calc hton` and `calc ntoh` were removed and are compile errors: every command above already converts, so a leftover `hton` would swap a value twice. `calc bswap <VAR> <bits>` is still there for data that really is byte-reversed (a little-endian field in a payload, say).
 
@@ -87,7 +100,7 @@ And how the packet gets it back:
 
 ## Branching & Control Flow
 * `match|if <field> <value>` - Opens a conditional block. If the packet field does not match the value, execution jumps past the block.
-* `match|if val %VAR <op> <val | %VAR>`, or the short form `if <VAR> <op> <val | %VAR>` - Compares variables logically (`lt`, `gt`, `le`, `ge`, `eq`, `ne`). `seq-lt`, `seq-le`, `seq-gt`, `seq-ge` compare 32-bit wrapping counters such as TCP sequence numbers (serial-number order, RFC 1982: A is before B when `(int32)(A - B) < 0`), valid while the two are less than 2^31 apart.
+* `match|if val %VAR <op> <val | %VAR>`, or the short form `if <VAR> <op> <val | %VAR>` - Compares variables (or [byte slices](#parts-of-a-variable) of them: `if S[0:8] eq %D[0:8]`) logically (`lt`, `gt`, `le`, `ge`, `eq`, `ne`). `seq-lt`, `seq-le`, `seq-gt`, `seq-ge` compare 32-bit wrapping counters such as TCP sequence numbers (serial-number order, RFC 1982: A is before B when `(int32)(A - B) < 0`), valid while the two are less than 2^31 apart.
 * `else` - Inverse of match/if criteria.
 * `end-match|end-if` - Closes the most recent conditional `match` block.
 

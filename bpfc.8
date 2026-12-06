@@ -191,7 +191,7 @@ A MAC is a 48-bit number, the first byte highest: \fBget src-mac M\fR of 02:66:7
 .BI "set val " "VAR[a:b] value"
 .TQ
 .BI "set val " "VAR %SRC[a:b]"
-Byte slices: bytes \fIa\fR to \fIb\fR\-1, byte 0 the highest of the declared size (the first on the wire), negative indexes from the end; \fB[i]\fR is one byte, \fB[:b]\fR and \fB[a:]\fR leave out a bound. A slice read is a number; a slice written keeps the other bytes. For A = 10.1.2.3, \fB%A[1:3]\fR is 0x0102 and \fB%A[\-1]\fR 0x03. Up to 8 bytes, or 16 between two 16-byte variables. An index outside the variable, an empty slice, slices of different lengths or a value that does not fit are compile errors. Only \fBset val\fR takes slices.
+Byte slices: bytes \fIa\fR to \fIb\fR\-1, byte 0 the highest of the declared size (the first on the wire), negative indexes from the end; \fB[i]\fR is one byte, \fB[:b]\fR and \fB[a:]\fR leave out a bound. A slice read is a number; a slice written keeps the other bytes. For A = 10.1.2.3, \fB%A[1:3]\fR is 0x0102 and \fB%A[\-1]\fR 0x03. Up to 8 bytes, or 16 between two 16-byte variables. An index outside the variable, an empty slice, slices of different lengths or a value that does not fit are compile errors. \fBif\fR, \fBmatch val\fR and \fBmatch\fR \fIfield\fR \fB%VAR[a:b]\fR compare slices (at most 8 bytes, as numbers): \fBmatch S[0:8] eq 0x20010db800000000\fR then \fBmatch S[8:] eq 1\fR compares an IPv6 address in two halves. Only \fBset val\fR writes into a slice.
 .SS Preprocessor
 These are expanded before compilation; \fB\-E\fR shows the result. A program that uses none of them and no \fB$\fR is compiled exactly as written.
 .TP

@@ -209,6 +209,7 @@ int map_is_array(int fd);
 int process_cmd_list(char *instr, const char *dir);
 void emit_drop_if_r0_error(void);
 static void emit_load_operand(int reg, const char *arg);
+static void emit_field_slice_r2(const char *var);
 static int valid_mac(const char *s);
 uint64_t mac_number(const char *m);
 
@@ -805,7 +806,7 @@ void define_var_at_offset(const char *name, int size, int stack_off) {
 
 static void no_slice_here(const char *name) {
     if (strchr(name, '[')) {
-        fprintf(stderr, "Error: '%s': byte slices ([a:b]) are only supported in set val; copy the bytes into a variable first (set val V %%%s)\n", name, name);
+        fprintf(stderr, "Error: '%s': byte slices ([a:b]) are only supported in set val, if, match val and match <field> %%VAR; copy the bytes into a variable first (set val V %%%s)\n", name, name);
         exit(1);
     }
 }
@@ -886,7 +887,7 @@ void add_safety_jump(void) {
  */
 int allocate_var(const char *name, int size) {
     if (strchr(name, '[')) {
-        fprintf(stderr, "Error: '%s': byte slices ([a:b]) are only supported in set val\n", name);
+        fprintf(stderr, "Error: '%s': byte slices ([a:b]) are only read by set val, if, match val and match <field> %%VAR, and only set val writes them\n", name);
         exit(1);
     }
     // 1. Already declared (and not freed): keep its slot and size
@@ -2320,7 +2321,7 @@ void compile_match_core(int offset, int size, uint32_t exp, uint32_t mask, const
          * field is brought to host order and its masked bits shifted down
          * before the compare. (The raw network-order bytes used to be
          * compared, so match ip-src %V never matched what get ip-src V read.) */
-        int v_off = get_var_offset(var);
+        int v_off = strchr(var, '[') ? 0 : get_var_offset(var);
 #if defined(HOST_LITTLE_ENDIAN)
         if (size > 1) {
             emit(((struct bpf_insn){.code=BPF_END|BPF_ALU|BPF_TO_BE, .dst_reg=BPF_REG_1, .imm=8 * (size == 2 ? 2 : 4)}));
@@ -2335,13 +2336,17 @@ void compile_match_core(int offset, int size, uint32_t exp, uint32_t mask, const
          * (zero-extended): a value the field cannot hold never matches. (It
          * used to be loaded at the field's size, so an 8-byte 0x13344
          * matched port 0x3344, and a 1-byte variable was read 2 bytes wide.) */
-        int v_sz = get_var_size(var);
-        if (v_sz == 16) {
-            fprintf(stderr, "Error: match: %s is a 16-byte variable (an IPv6 address), not a number\n", var);
-            exit(1);
+        if (strchr(var, '[')) {
+            emit_field_slice_r2(var);          /* match tcp-dst %V[-2:] */
+        } else {
+            int v_sz = get_var_size(var);
+            if (v_sz == 16) {
+                fprintf(stderr, "Error: match: %s is a 16-byte variable (an IPv6 address), not a number\n", var);
+                exit(1);
+            }
+            emit_load_operand(BPF_REG_2, var);
         }
         (void)v_off;
-        emit_load_operand(BPF_REG_2, var);
 
         add_block_jump();
         emit(((struct bpf_insn){.code=BPF_JMP|BPF_JNE|BPF_X, .dst_reg=BPF_REG_1, .src_reg=BPF_REG_2, .imm=0}));
@@ -2614,14 +2619,22 @@ static const char *static_hex(uint64_t v) {
     return b;
 }
 
+static void compile_match_slice(const char *var1_name, const char *op, const char *var2_or_val);
+static int slice_operand(const char *v);
+
 void compile_match_var(const char *var1_name, const char *op, const char *var2_or_val) {
+    /* byte slices on either side: VAR[a:b] / %VAR[a:b] */
+    if (strchr(var1_name, '[') || slice_operand(var2_or_val)) {
+        compile_match_slice(var1_name, op, var2_or_val);
+        return;
+    }
     // Start a new logical block (will contain 1 jump)
     start_match_block();
 
     int v1_off = get_var_offset(var1_name);
     int v1_sz = get_var_size(var1_name);
     if (v1_sz == 16) {
-        fprintf(stderr, "Error: %s is a 16-byte variable (an IPv6 address), not a number: compare it with match ip6-src|ip6-dst, or a slice (set val P %%%s[0:8])\n",
+        fprintf(stderr, "Error: %s is a 16-byte variable (an IPv6 address), not a number: compare it with match ip6-src|ip6-dst, or 8 bytes at a time (if %s[0:8] eq ...)\n",
                 var1_name, var1_name + (var1_name[0] == '%'));
         exit(1);
     }
@@ -2682,7 +2695,7 @@ void compile_match_var(const char *var1_name, const char *op, const char *var2_o
         int v2_off = get_var_offset(var2_or_val);
         int v2_sz = get_var_size(var2_or_val);
         if (v2_sz == 16) {
-            fprintf(stderr, "Error: %s is a 16-byte variable (an IPv6 address), not a number: compare it with match ip6-src|ip6-dst, or a slice (set val P %%%s[0:8])\n",
+            fprintf(stderr, "Error: %s is a 16-byte variable (an IPv6 address), not a number: compare it with match ip6-src|ip6-dst, or 8 bytes at a time (if %s[0:8] eq ...)\n",
                     var2_or_val, var2_or_val + 1);
             exit(1);
         }
@@ -4166,8 +4179,9 @@ static void compile_set_var_whole(const char *dst_var, const char *src_val) {
  * ---------------------------------------------------------------------- */
 struct vslice { char name[64]; int has; int a, b; int size, width, off; };
 
+static const char *slice_ctx = "set val";     /* the command, for errors */
 static void slice_err(const char *tok, const char *why) {
-    fprintf(stderr, "Error: set val: '%s': %s\n", tok, why);
+    fprintf(stderr, "Error: %s: '%s': %s\n", slice_ctx, tok, why);
     exit(1);
 }
 
@@ -4338,6 +4352,80 @@ void compile_set_var(const char *dst_var, const char *src_val) {
         emit(BPF_MOV64_IMM(BPF_REG_1, 0));
         for (int i = d.a; i < d.b - slen; i++) emit(BPF_STX_MEM(BPF_B, BPF_REG_10, BPF_REG_1, d.off + i));
     }
+}
+
+static int slice_operand(const char *v) { return v[0] == '%' && strchr(v, '[') != NULL; }
+
+/* a slice (at most 8 bytes) or a whole variable (not 16 bytes) into R1 */
+static int emit_operand_slice(const char *v) {
+    struct vslice sl;
+    parse_vslice(v, &sl);
+    if (!sl.has) {
+        if (sl.size == 16) slice_err(v, "a 16-byte variable is not a number: compare a slice of it (at most 8 bytes)");
+        emit_ld_var(BPF_REG_1, sl.off, sl.size);
+        return sl.size;
+    }
+    if (sl.b - sl.a > 8) slice_err(v, "more than 8 bytes: compare at most 8 bytes at a time");
+    emit_read_slice(&sl, sl.a, sl.b);
+    return sl.b - sl.a;
+}
+
+/*
+ * if / match val with slices: match S[0:8] eq 0x20010db800000000, if A[0] eq
+ * %B[3], ... The slice is a number (right-aligned), compared at 64 bits with
+ * the other side, as set val %S[a:b] would store it.
+ */
+static void compile_match_slice(const char *var1_name, const char *op, const char *var2_or_val) {
+    slice_ctx = "match";
+    static const struct { const char *op; int inv; } ops[] = {
+        {"lt", BPF_JGE}, {"gt", BPF_JLE}, {"le", BPF_JGT}, {"ge", BPF_JLT}, {"eq", BPF_JNE}, {"ne", BPF_JEQ},
+        {"seq-lt", BPF_JSGE}, {"seq-le", BPF_JSGT}, {"seq-gt", BPF_JSLE}, {"seq-ge", BPF_JSLT},
+    };
+    int inv = -1, seq = !strncmp(op, "seq-", 4);
+    for (unsigned i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) if (!strcmp(op, ops[i].op)) inv = ops[i].inv;
+    if (inv < 0) { fprintf(stderr, "Error: Unknown conditional operator '%s'\n", op); exit(1); }
+    start_match_block();
+
+    /* the right side into R3 */
+    if (var2_or_val[0] == '%') {
+        emit_operand_slice(var2_or_val);
+        emit(BPF_MOV64_REG(BPF_REG_3, BPF_REG_1));
+    }
+    /* the left side into R1 */
+    int lw = emit_operand_slice(var1_name);
+    if (var2_or_val[0] != '%') {
+        uint64_t v;
+        if (valid_mac(var2_or_val)) v = mac_number(var2_or_val);
+        else {
+            char *end; errno = 0;
+            v = strtoull(var2_or_val, &end, 0);
+            if (errno || *end || end == var2_or_val) slice_err(var2_or_val, "not a number or MAC");
+        }
+        if (var2_or_val[0] != '-' && lw < 8 && v >> (8 * lw))
+            slice_err(var2_or_val, "does not fit in the slice");
+        emit_imm64(BPF_REG_3, v);
+    }
+    if (seq) {
+        emit(BPF_ALU64_REG(BPF_SUB, BPF_REG_1, BPF_REG_3));
+        emit(BPF_ALU64_IMM(BPF_LSH, BPF_REG_1, 32));
+        add_block_jump();
+        emit(((struct bpf_insn){.code = BPF_JMP | inv | BPF_K, .dst_reg = BPF_REG_1, .imm = 0}));
+    } else {
+        add_block_jump();
+        emit(((struct bpf_insn){.code = BPF_JMP | inv | BPF_X, .dst_reg = BPF_REG_1, .src_reg = BPF_REG_3}));
+    }
+    slice_ctx = "set val";
+}
+
+/* match <field> %VAR[a:b]: the slice into R2, keeping the field in R1 */
+static void emit_field_slice_r2(const char *var) {
+    const char *saved = slice_ctx;
+    slice_ctx = "match";
+    emit(BPF_MOV64_REG(BPF_REG_4, BPF_REG_1));
+    emit_operand_slice(var);
+    emit(BPF_MOV64_REG(BPF_REG_2, BPF_REG_1));
+    emit(BPF_MOV64_REG(BPF_REG_1, BPF_REG_4));
+    slice_ctx = saved;
 }
 
 void compile_encap_mpls(uint32_t lbl, uint8_t bos) {
@@ -7509,7 +7597,7 @@ void help(const char *arg0) {
 	"set <field> <INT|0x00|%VAR>"		,"set specified field to integer, hex value or value stored in variable VAR",
 	"set val <VAR>[a:b] <n|MAC|%VAR[a:b]>"	,"set a variable, or bytes a..b-1 of it (byte 0 highest, -1 the last), from a number, a MAC or (bytes of) a variable",
 	"get <field> <VAR>"			,"get specified field and store into VAR",
-	"if <VAR> <op> <VAL|MAC|%VAR>"		,"conditional branch; operators: lt gt le ge eq ne (unsigned)",
+	"if <VAR>[a:b] <op> <VAL|MAC|%VAR[a:b]>"	,"conditional branch; operators: lt gt le ge eq ne (unsigned); [a:b] compares bytes a..b-1 (at most 8)",
 	"else"					,"begin false branch of the current if block",
 	"end-if"				,"close the current if or if/else block",
 	"match <field> <INT|0x00|%VAR>"		,"conditional, check if field equals value or variable, if so continue execution",

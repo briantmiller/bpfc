@@ -151,4 +151,22 @@ val VAL-field-wide-equal  'decl V 8; set val V 0x3344; match tcp-dst %V; set map
 val VAL-field-narrow-var  'decl V 1; set val V 6; match ip-proto %V; set map VAL 0 1; end-match' $TCP4 0 1
 val VAL-field-1-byte-port 'decl V 1; set val V 0x44; match tcp-dst %V; set map VAL 0 1; end-match' $TCP4 0 none
 
+echo "slices in if, match val and match <field>"
+val VAL-cmp-ip6-both      'get ip6-src S; match S[0:8] eq 0x20010db800000000; match S[8:] eq 1; set map VAL 0 1; end-match; end-match' $IP6 0 1
+val VAL-cmp-ip6-lo-no     'get ip6-src S; match S[0:8] eq 0x20010db800000000; match S[8:] eq 2; set map VAL 0 1; end-match; end-match' $IP6 0 none
+val VAL-cmp-ip6-hi-no     'get ip6-src S; match S[0:8] eq 0x20010db800000001; match S[8:] eq 1; set map VAL 0 1; end-match; end-match' $IP6 0 none
+val VAL-cmp-ip6-const     'const HI 0x20010db800000000; get ip6-src S; if S[0:8] eq $HI; set map VAL 0 1; end-if' $IP6 0 1
+val VAL-cmp-ip6-two-vars  'get ip6-src S; get ip6-dst D; if S[0:8] eq %D[0:8]; set map VAL 0 1; end-if' $IP6 0 1
+val VAL-cmp-ip6-lt        'get ip6-src S; get ip6-dst D; if S[-1] lt %D[-1]; set map VAL 0 1; end-if' $IP6 0 1
+val VAL-cmp-ip6-ne        'get ip6-src S; if S[0:2] ne 0x2001; set map VAL 0 1; end-if' $IP6 0 none
+val VAL-cmp-match-val     'get ip6-src S; match val %S[-8:] eq 1; set map VAL 0 1; end-match' $IP6 0 1
+val VAL-cmp-ip4-byte      'get ip-src A; if A[0] eq 10; set map VAL 0 1; end-if' $TCP4 0 1
+val VAL-cmp-ip4-bytes     'get ip-src A; if A[1:3] eq 0x0102; set map VAL 0 1; end-if' $TCP4 0 1
+val VAL-cmp-slice-slice   'get ip-src A; get ip-dst D; if A[3] lt %D[3]; set map VAL 0 1; end-if' $TCP4 0 1
+val VAL-cmp-var-slice     'get ip-src A; decl B 4; set val B 0x0102; if B eq %A[1:3]; set map VAL 0 1; end-if' $TCP4 0 1
+val VAL-cmp-mac-oui       'get src-mac M; if M[0:3] eq 0x026677; set map VAL 0 1; end-if' $TCP4 0 1
+val VAL-cmp-field-slice   'decl P 8; set val P 0x99993344; match tcp-dst %P[-2:]; set map VAL 0 1; end-match' $TCP4 0 1
+val VAL-cmp-field-whole   'decl P 8; set val P 0x99993344; match tcp-dst %P; set map VAL 0 1; end-match' $TCP4 0 none
+val VAL-cmp-seq           'get tcp-seq S; decl T 8; set val T %S; calc add T 5; if S[0:4] seq-lt %T; set map VAL 0 1; end-if' $TCP4 0 1
+
 tests_exit
