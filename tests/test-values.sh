@@ -130,4 +130,25 @@ echo "IPv6 variables"
 val VAL-ip6-neighbor-kept 'decl W 4; set val W 7; decl S 16; get ip6-src S; set map VAL 0 %W' $IP6 0 7
 bytes VAL-ip6-copy        'get ip6-src S; set ip6-dst %S' $IP6 38 20010db8000000000000000000000001
 
+echo "mixed sizes compare the actual numbers"
+# every pair of sizes, both orders: equal values match, and a value only the
+# wider side can hold never equals the narrower one
+for a in 1 2 4 8; do for b in 1 2 4 8; do
+	val VAL-mix-eq-$a-$b "decl A $a; decl B $b; set val A 5; set val B 5; if A eq %B; set map VAL 0 1; end-if" $TCP4 0 1
+	w=$a; [ $b -gt $w ] && w=$b
+	[ $a -eq $b ] && continue
+	big=$(( w == 8 ? 0x100000005 : w == 4 ? 0x10005 : 0x105 ))
+	if [ $b -gt $a ]; then
+		val VAL-mix-ne-$a-$b "decl A $a; decl B $b; set val A 5; set val B $big; if A eq %B; set map VAL 0 1; end-if" $TCP4 0 none
+		val VAL-mix-lt-$a-$b "decl A $a; decl B $b; set val A 5; set val B $big; if A lt %B; set map VAL 0 1; end-if" $TCP4 0 1
+	else
+		val VAL-mix-ne-$a-$b "decl A $a; decl B $b; set val A $big; set val B 5; if A eq %B; set map VAL 0 1; end-if" $TCP4 0 none
+		val VAL-mix-gt-$a-$b "decl A $a; decl B $b; set val A $big; set val B 5; if A gt %B; set map VAL 0 1; end-if" $TCP4 0 1
+	fi
+done; done
+val VAL-field-wide-var    'decl V 8; set val V 0x13344; match tcp-dst %V; set map VAL 0 1; end-match' $TCP4 0 none
+val VAL-field-wide-equal  'decl V 8; set val V 0x3344; match tcp-dst %V; set map VAL 0 1; end-match' $TCP4 0 1
+val VAL-field-narrow-var  'decl V 1; set val V 6; match ip-proto %V; set map VAL 0 1; end-match' $TCP4 0 1
+val VAL-field-1-byte-port 'decl V 1; set val V 0x44; match tcp-dst %V; set map VAL 0 1; end-match' $TCP4 0 none
+
 tests_exit

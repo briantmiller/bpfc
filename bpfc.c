@@ -2331,10 +2331,18 @@ void compile_match_core(int offset, int size, uint32_t exp, uint32_t mask, const
             int shift = __builtin_ctz(mask);
             emit(((struct bpf_insn){.code=BPF_ALU64|BPF_RSH|BPF_K, .dst_reg=BPF_REG_1, .imm=shift}));
         }
-        if (size==1) emit(BPF_LDX_MEM(BPF_B, BPF_REG_2, BPF_REG_10, v_off));
-        else if (size==2) emit(BPF_LDX_MEM(BPF_H, BPF_REG_2, BPF_REG_10, v_off));
-        else emit(BPF_LDX_MEM(BPF_W, BPF_REG_2, BPF_REG_10, v_off));
-        
+        /* The variable at its own size, compared at 64 bits with the field
+         * (zero-extended): a value the field cannot hold never matches. (It
+         * used to be loaded at the field's size, so an 8-byte 0x13344
+         * matched port 0x3344, and a 1-byte variable was read 2 bytes wide.) */
+        int v_sz = get_var_size(var);
+        if (v_sz == 16) {
+            fprintf(stderr, "Error: match: %s is a 16-byte variable (an IPv6 address), not a number\n", var);
+            exit(1);
+        }
+        (void)v_off;
+        emit_load_operand(BPF_REG_2, var);
+
         add_block_jump();
         emit(((struct bpf_insn){.code=BPF_JMP|BPF_JNE|BPF_X, .dst_reg=BPF_REG_1, .src_reg=BPF_REG_2, .imm=0}));
     } else if ((int32_t)exp < 0) {
@@ -2612,6 +2620,11 @@ void compile_match_var(const char *var1_name, const char *op, const char *var2_o
 
     int v1_off = get_var_offset(var1_name);
     int v1_sz = get_var_size(var1_name);
+    if (v1_sz == 16) {
+        fprintf(stderr, "Error: %s is a 16-byte variable (an IPv6 address), not a number: compare it with match ip6-src|ip6-dst, or a slice (set val P %%%s[0:8])\n",
+                var1_name, var1_name + (var1_name[0] == '%'));
+        exit(1);
+    }
 
     // 1. Load the first variable into R1
     if (v1_sz == 1) emit(BPF_LDX_MEM(BPF_B, BPF_REG_1, BPF_REG_10, v1_off));
@@ -2631,6 +2644,10 @@ void compile_match_var(const char *var1_name, const char *op, const char *var2_o
         else if (strcmp(op, "seq-gt") == 0) sop = BPF_JSLE;
         else if (strcmp(op, "seq-ge") == 0) sop = BPF_JSLT;
         if (sop == -1) { fprintf(stderr, "Error: Unknown conditional operator '%s'\n", op); exit(1); }
+        if (var2_or_val[0] == '%' && get_var_size(var2_or_val) == 16) {
+            fprintf(stderr, "Error: %s is a 16-byte variable (an IPv6 address), not a number\n", var2_or_val);
+            exit(1);
+        }
         emit_load_operand(BPF_REG_2, var2_or_val);
         emit(BPF_ALU64_REG(BPF_SUB, BPF_REG_1, BPF_REG_2));
         emit(BPF_ALU64_IMM(BPF_LSH, BPF_REG_1, 32));
@@ -2653,12 +2670,22 @@ void compile_match_var(const char *var1_name, const char *op, const char *var2_o
         exit(1);
     }
 
+    /* Both sides are numbers, compared at the wider of the two sizes (64
+     * bits when either is 8 bytes), so mixed sizes compare the actual values.
+     * (The left side alone used to decide: a 4-byte A against an 8-byte B
+     * compared only B's low 32 bits, so 5 eq 0x100000005.) */
     int jmp_class = (v1_sz <= 4) ? BPF_JMP32 : BPF_JMP;
+    if (var2_or_val[0] == '%' && get_var_size(var2_or_val) > 4) jmp_class = BPF_JMP;
     
     // 2. Perform comparison and conditional jump
     if (var2_or_val[0] == '%') {
         int v2_off = get_var_offset(var2_or_val);
         int v2_sz = get_var_size(var2_or_val);
+        if (v2_sz == 16) {
+            fprintf(stderr, "Error: %s is a 16-byte variable (an IPv6 address), not a number: compare it with match ip6-src|ip6-dst, or a slice (set val P %%%s[0:8])\n",
+                    var2_or_val, var2_or_val + 1);
+            exit(1);
+        }
         
         // Load the second variable into R2
         if (v2_sz == 1) emit(BPF_LDX_MEM(BPF_B, BPF_REG_2, BPF_REG_10, v2_off));

@@ -172,6 +172,12 @@ bad CC-err-get-ip6-8         "an IPv6 address needs a 16-byte variable" "decl V 
 bad CC-err-set-ip6-small     "needs a 16-byte variable"     "decl V 8; set ip6-src %V"
 bad CC-err-set-ip6-undecl    "Undefined variable 'NOPE'"    "set ip6-dst %NOPE"
 ok  CC-get-set-ip6-16        "decl V 16; get ip6-src V; set ip6-dst %V; get ip6-dst W; set ip6-src %W"
+# a 16-byte variable is an address, not a number
+bad CC-err-if-ip6-left       "is a 16-byte variable"        "decl S 16; decl B 8; if S eq %B; drop; end-if"
+bad CC-err-if-ip6-right      "is a 16-byte variable"        "decl S 16; decl B 8; if B eq %S; drop; end-if"
+bad CC-err-seq-ip6           "is a 16-byte variable"        "decl S 16; decl B 8; if B seq-lt %S; drop; end-if"
+bad CC-err-match-field-ip6   "is a 16-byte variable"        "decl S 16; match ip-proto %S; drop; end-match"
+ok  CC-if-mixed-sizes        "decl A 1; decl B 8; if A eq %B; drop; end-if; if B lt %A; drop; end-if"
 
 # ---------------- terminals and control flow ----------------
 for c in drop continue accept reclassify "redirect lo" "redirect lo ingress" "redirect-neigh lo"; do
