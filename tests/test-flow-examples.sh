@@ -56,6 +56,28 @@ attach() { R $BPFC -m $MAPS -i fr0 -d ingress -p 10 "$@" >/dev/null || test_fail
 # counts what passed the example (priority 200 runs only if the example did not drop)
 passed() { R $BPFC -m $MAPS -i fr0 -d ingress -p 200 "count PASS $*" >/dev/null || test_fail "attach counter"; }
 reset() { R $BPFC -i fr0 -c; rm -f $MAPS/[A-Z]*; }
+# stamp '<match ...;>' '<end-match ...>': record when the first and the last
+# frame the matches select arrived (map TS, keys 0 and 1), at priority 5,
+# before the example. A rate check then allows for the time the burst really
+# took: the sender can be descheduled on a busy host, and the policer earns
+# tokens meanwhile.
+stamp() {
+	R $BPFC -m $MAPS -i fr0 -d ingress -p 5 "$1 get time T; get map TS 0 F; if F eq 0; set map TS 0 %T; end-if; set map TS 1 %T; $2" >/dev/null ||
+		test_fail "attach stamp"
+}
+# span_ns: nanoseconds between the first and the last stamped frame
+span_ns() {
+	local k v a=0 b=0
+	while read -r k v; do
+		[ $((k)) -eq 0 ] && a=$v
+		[ $((k)) -eq 1 ] && b=$v
+	done < <(bp -r TS 2>/dev/null | awk '/Key:/ { print $3, $6 }')
+	echo $((b - a))
+}
+# allowed RATE BURST: the most a GCRA policer of RATE/s with BURST passes over
+# the stamped span: BURST + 1 at once, then one per 1/RATE s (1 ms of slack:
+# the policer sees each frame a little after the stamp)
+allowed() { echo $(( $2 + 1 + $1 * ($(span_ns) + 1000000) / 1000000000 )); }
 # dv MAP: the first entry's value, in decimal
 dv() { local x; x=$(bp -r $1 | awk '/Key:/ {print $6; exit}'); echo $(( ${x:-0} )); }
 
@@ -93,20 +115,23 @@ check "BGP from the peer passes ($(pc 10.66.0.1 179))" [ "$(pc 10.66.0.1 179)" =
 check "BGP from elsewhere is dropped ($(pc 10.66.0.5 179))" [ -z "$(pc 10.66.0.5 179)" ]
 reset
 attach -f $EX/copp.bpfc
+stamp 'match ip-dst 10.66.0.2; match dst-port 22;' 'end-match; end-match'
 R $BPFC -m $MAPS -i fr0 -d ingress -p 200 'match ip-dst 10.66.0.2; count PASSL dst-port; end-match; match ip-dst 10.99.0.1; count PASST dst-port; end-match' >/dev/null
 bp -w LOCAL 10.66.0.2/32 1 >/dev/null
 send proto=tcp,src=10.66.0.7,dst=10.66.0.2,dport=22,tcpflags=2,count=50 proto=tcp,src=10.66.0.7,dst=10.99.0.1,dport=22,tcpflags=2,count=30
 L=$(bp -r PASSL -K dst-port | awk '$1 == 22 {print $2}'); TR=$(bp -r PASST -K dst-port | awk '$1 == 22 {print $2}')
-check "SSH to the router: a burst of 50 passes 20-21 (${L:-0})" [ "${L:-0}" -ge 20 -a "${L:-0}" -le 21 ]
+M=$(allowed 10 20)
+check "SSH to the router: a burst of 50 passes 20-$M (${L:-0}, in $(( $(span_ns) / 1000000 )) ms)" [ "${L:-0}" -ge 20 -a "${L:-0}" -le $M ]
 check "SSH in transit is not policed (${TR:-0} of 30)" [ "${TR:-0}" = 30 ]
 reset
 
 echo "== storm-control: ARP per source MAC"
 attach -f $EX/storm-control.bpfc
+stamp 'match arp;' 'end-match'
 passed src-mac:8
 send l3=arp,count=100
-A=$(dv PASS)
-check "ARP burst of 100: 40-41 pass (${A:-0})" [ "${A:-0}" -ge 40 -a "${A:-0}" -le 41 ]
+A=$(dv PASS) M=$(allowed 20 40)
+check "ARP burst of 100: 40-$M pass (${A:-0}, in $(( $(span_ns) / 1000000 )) ms)" [ "${A:-0}" -ge 40 -a "${A:-0}" -le $M ]
 reset
 
 echo "== customer-accounting and conversations: readable keys"
