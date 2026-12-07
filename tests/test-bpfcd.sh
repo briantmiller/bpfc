@@ -97,6 +97,7 @@ printf 'match icmp; drop\n'               > "$CFG/$A/egress/10.bpfc"
 printf 'match arp; drop\n'                > "$CFG/$B/ingress/5.bpfc"
 printf 'bogus-instruction 1\n'            > "$CFG/$A/egress/30.bpfc"
 printf 'match tcp; drop\n'                > "$CFG/$A/ingress/010.bpfc"   # invalid name: ignored
+printf 'get ip-dst K; calc bswap K\n'    > "$CFG/$A/ingress/40.bpfc"    # compiles, with a warning
 write_conf
 ip link add $A type veth peer name ${A}p
 
@@ -117,6 +118,28 @@ check "bpfcctl status: - for a program without one" eval '$BPFCCTL -s $T/run sta
 check "bpfcctl show shows the name"            eval '$BPFCCTL -s $T/run show $A ingress 10 | grep -q "^  name: *Drop TCP$"'
 check "status JSON has the name"               eval '$BPFCCTL -s $T/run status --json | grep -q "\"name\": *\"Drop TCP\""'
 check "install logged with the name"           grep -q 'installed .*/10.bpfc "Drop TCP"' "$T/log"
+# A program bpfc compiles with warnings: installed, the first warning as its
+# note (status, the reload summary), bpfc's output kept for bpfcctl show
+check "warning: program installed"             is_status $A ingress 40 installed
+check "warning: bpfcctl status shows it"       eval '$BPFCCTL -s $T/run status | grep -q -- "-> warning: calc bswap K: K holds ip-dst"'
+check "warning: bpfcctl show has the output"   eval '$BPFCCTL -s $T/run show $A ingress 40 | grep -q "it compiled, with warnings"'
+check "warning: logged"                        grep -q "ingress prio 40: 1 warning from bpfc: calc bswap K" "$T/log"
+check "warning: listed by bpfcctl reload"      eval '$BPFCCTL -c "$T/etc/bpfc.conf" reload | grep -q "WARNING $A ingress 40: calc bswap K"'
+# bpfcctl check (the package upgrade hook): generators first, then every
+# program recompiled and reported. A fake generator stands in for linkcap and
+# dataplane, and BPFC_RUN_ROOT hides any namespace instances of the host.
+printf '#!/bin/sh\n[ "$1" = --upgrade ] || exit 2\n[ -e "%s/gen.done" ] && exit 0\ntouch "%s/gen.done"; echo "upgraded fake0 (test)"\n' "$T" "$T" > "$T/fakegen"
+chmod +x "$T/fakegen"
+mkdir -p "$T/runroot"
+CHECK="env BPFCCTL_GENERATORS=$T/fakegen BPFC_RUN_ROOT=$T/runroot $BPFCCTL -c $T/etc/bpfc.conf check"
+$CHECK > "$T/check.out" 2>&1; CRC=$?
+check "check: ran the generator"               grep -q "upgraded fake0 (test)" "$T/check.out"
+check "check: reports the failure"             grep -q "FAILED $A egress 30" "$T/check.out"
+check "check: reports the warning"             grep -q "WARNING $A ingress 40" "$T/check.out"
+check "check: explains the failure"            grep -q "do not compile with bpfc" "$T/check.out"
+check "check: exit 2 for a failure"            [ "$CRC" = 2 ]
+check "check --once: silent the second time"   eval '[ -z "$($CHECK --once 2>&1)" ]'
+check "check without --once: reports again"    eval '$CHECK 2>&1 | grep -q "FAILED $A egress 30"'
 # Non-root users must see a root-owned daemon as running (kill(pid, 0) gives EPERM, not ESRCH).
 if id nobody >/dev/null 2>&1; then
 	chmod 755 "$T"

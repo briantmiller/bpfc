@@ -212,7 +212,7 @@ bad CC-err-op-arrow      "Invalid match val operation =>" "decl A 4; if A => 3; 
 bad CC-err-op-single-eq  "Invalid match val operation ="  "decl A 4; if A = 3; drop; end-if"
 bad CC-err-slice-in-calc  "only supported in set val, if"     "decl A 4; calc add A %A[0:1]"
 bad CC-err-slice-in-get   "only read by set val, if"     "get ip-src A[0:2]"
-bad CC-err-mac-narrow     "a MAC needs a 6- or 8-byte"    "decl M 4; get src-mac M"
+bad CC-err-mac-narrow     "M is 4 bytes and src-mac is 6"    "decl M 4; get src-mac M"
 bad CC-err-if-too-wide    "does not fit"                  "decl V 4; if V eq 0x100000000; drop; end-if"
 bad CC-err-if-mac-narrow  "does not fit"                  "decl V 4; if V eq 02:00:00:00:00:01; drop; end-if"
 bad CC-err-decl-7         "decl size must be 1, 2, 4, 6"  "decl V 7"
@@ -220,8 +220,8 @@ bad CC-err-match-port-undecl "Undefined variable 'NOPE'"  "match tcp-dst %NOPE; 
 bad CC-err-match-mac-undecl  "Undefined variable 'NOPE'"  "match src-mac %NOPE; drop; end-match"
 # an IPv6 address is 16 bytes: a smaller variable used to take all 16 (get
 # overwrote the variable declared before it; set read past the variable)
-bad CC-err-get-ip6-small     "an IPv6 address needs a 16-byte variable" "decl W 4; decl V 2; get ip6-src V"
-bad CC-err-get-ip6-8         "an IPv6 address needs a 16-byte variable" "decl V 8; get ip6-dst V"
+bad CC-err-get-ip6-small     "V is 2 bytes and ip6-src is 16" "decl W 4; decl V 2; get ip6-src V"
+bad CC-err-get-ip6-8         "V is 8 bytes and ip6-dst is 16" "decl V 8; get ip6-dst V"
 bad CC-err-set-ip6-small     "needs a 16-byte variable"     "decl V 8; set ip6-src %V"
 bad CC-err-set-ip6-undecl    "Undefined variable 'NOPE'"    "set ip6-dst %NOPE"
 ok  CC-get-set-ip6-16        "decl V 16; get ip6-src V; set ip6-dst %V; get ip6-dst W; set ip6-src %W"
@@ -238,6 +238,83 @@ for c in drop continue accept reclassify "redirect lo" "redirect lo ingress" "re
 done
 ok CC-else-terminal      "decl X 4; if val X eq 1; drop; else; continue; end-if"
 ok CC-else-plain         "decl X 4; if val X eq 1; set ip-tos 1; else; set ip-tos 2; end-if"
+
+# Block structure: one else per block; end-if/end-match on the other kind of
+# block warns; a program may end with blocks open
+bad CC-err-else-twice      "a second else in the same if block" "decl X 4; if X eq 1; set ip-tos 1; else; set ip-tos 2; else; set ip-tos 3; end-if"
+bad CC-err-else-twice-term "a second else in the same if block" "decl X 4; if X eq 1; drop; else; drop; else; accept; end-if"
+bad CC-err-else-twice-match "a second else in the same match block" "match tcp; drop; else; accept; else; continue; end-match"
+ok  CC-else-nested-ok      "decl X 4; if X eq 1; match tcp; drop; else; accept; end-match; else; drop; end-if"
+# warn <name> <message substring> <program>: compiles (exit 0) with the warning
+warn() {
+	local out rc
+	[ -n "$XDP_SWEEP_IF" ] && return
+	out=$("$BPFC" "${@:3}" 2>&1); rc=$?
+	if [ $rc -eq 0 ] && [[ "$out" == *"Warning: $2"* ]]; then test_pass "$1"
+	else test_fail "$1"; echo "    $3"; echo "    want exit 0 and 'Warning: $2'; got exit $rc:"; echo "$out" | head -3 | sed 's/^/    /'; fi
+}
+warn CC-warn-end-if-on-match  "end-if closes a match block (opened at <command line>:1); use end-match" "match tcp; drop; end-if"
+warn CC-warn-end-match-on-if  "end-match closes an if block (opened at <command line>:1); use end-if" "decl X 4; if X eq 1; drop; end-match"
+ok   CC-open-block-at-end     "match tcp; drop"
+ok   CC-open-blocks-at-end    "decl X 4; match tcp; if X eq 1; drop"
+# both branches end the packet: what follows can never run (the kernel used
+# to refuse it with an unreachable-instruction dump)
+bad CC-err-after-full-block "both branches of the block just closed end the packet" "decl X 4; if X eq 1; drop; else; accept; end-if; set ip-tos 1"
+ok  CC-full-block-at-end    "decl X 4; if X eq 1; drop; else; accept; end-if"
+ok  CC-full-block-in-else   "match tcp; match ip-proto 17; drop; else; accept; end-match; else; drop; end-match"
+ok  CC-full-block-label     "decl X 4; if X eq 1; goto L; end-if; if X eq 2; drop; else; accept; end-if; label L; set ip-tos 1"
+
+# Values that do not fit, and literals that are not numbers, are errors
+bad CC-err-setval-fit      "V is 1 byte (0 to 255), so 300 does not fit" "decl V 1; set val V 300"
+bad CC-err-setval-fit-neg  "so -129 does not fit"                        "decl V 1; set val V -129"
+ok  CC-setval-fit-max      "decl V 1; set val V 255; decl W 2; set val W 65535; decl Y 1; set val Y -128"
+bad CC-err-setval-abc      "'abc' is not a number"                       "decl V 4; set val V abc"
+bad CC-err-setval-12abc    "'12abc' is not a number"                     "decl V 4; set val V 12abc"
+bad CC-err-setval-dotted   "an IPv4 address in hex, 10.1.2.3 = 0x0a010203" "decl V 4; set val V 10.1.2.3"
+warn CC-warn-setval-narrow "set val V %W: W is 4 bytes and V only 2, so only the low 2 bytes are kept; write %W[-2:]" "decl V 2; decl W 4; set val V %W"
+ok  CC-setval-narrow-slice "decl V 2; decl W 4; set val V %W[-2:]"
+ok  CC-setval-widen        "decl V 8; decl W 2; set val V %W"
+bad CC-err-calc-literal    "'1x' is not a number"                        "decl V 4; calc add V 1x"
+bad CC-err-if-literal      "'abc' is not a number"                       "decl V 4; if V eq abc; drop; end-if"
+bad CC-err-get-narrow      "V is 2 bytes and tcp-seq is 4, so the value would be cut" "decl V 2; get tcp-seq V"
+bad CC-err-get-narrow-bytes "V is 1 byte and bytes is 4"                 "decl V 1; get bytes 26 4 V"
+bad CC-err-get-narrow-cb   "V is 2 bytes and skb-cb is 4"                "decl V 2; get skb-cb 1 V"
+ok  CC-get-wider-ok        "decl V 8; get tcp-win V; decl M 8; get src-mac M"
+# get declares an undeclared variable at the field's size
+warn CC-get-autodecl-size  "set val P %W: W is 4 bytes and P only 2"                   "get tcp-dst P; decl W 4; set val P %W"
+ok  CC-get-autodecl-reuse  "get ip-src A; get ip-dst A"
+
+# Declarations
+bad CC-err-redecl          "V is already declared with 4 bytes"          "decl V 4; decl V 2"
+ok  CC-redecl-same         "decl V 4; decl V 4"
+ok  CC-redecl-after-free   "decl V 4; free V; decl V 2"
+bad CC-err-free-unknown    "free NOPE: no variable NOPE is declared"     "free NOPE"
+bad CC-err-free-twice      "free V: no variable V is declared"           "decl V 4; free V; free V"
+bad CC-err-decl-name       "'9V' is not a variable name"                 "decl 9V 4"
+bad CC-err-get-name        "'a-b' is not a variable name"                "get ip-src a-b"
+
+# Arithmetic with a constant the kernel would refuse
+bad CC-err-div0            "calc div V 0: division by 0"                 "decl V 4; calc div V 0"
+bad CC-err-mod0            "calc mod V 0: remainder by 0"                "decl V 4; calc mod V 0"
+bad CC-err-lsh64           "calc lsh V 64: a shift by 0 to 63 bits"      "decl V 8; calc lsh V 64"
+bad CC-err-rsh-neg         "a shift by 0 to 63 bits"                     "decl V 8; calc rsh V -1"
+ok  CC-shift63             "decl V 8; calc lsh V 63; calc rsh V 63; calc div V 3; calc mod V 7"
+
+# calc bswap on a field value as get stored it: bpfc 0.1.x programs needed it
+warn CC-warn-bswap-field     "calc bswap K: K holds ip-dst as get stored it, already in host byte order" "get ip-dst K; calc bswap K"
+warn CC-warn-bswap-port      "calc bswap P: P holds tcp-src as get stored it" "decl P 4; get tcp-src P; calc bswap P 16"
+# nowarn <name> <program>: compiles with no warning
+nowarn() {
+	local out rc
+	[ -n "$XDP_SWEEP_IF" ] && return
+	out=$("$BPFC" "${@:2}" 2>&1); rc=$?
+	if [ $rc -eq 0 ] && [[ "$out" != *"Warning:"* ]]; then test_pass "$1"
+	else test_fail "$1"; echo "    $2"; echo "$out" | grep -m2 -E "Warning|Error" | sed 's/^/    /'; fi
+}
+nowarn CC-nowarn-bswap-after-use "get tcp-src P; set map M 0 %P; calc bswap P"
+nowarn CC-nowarn-bswap-bytes     "get bytes 26 4 B; calc bswap B"
+nowarn CC-nowarn-bswap-time      "get time T; calc bswap T"
+nowarn CC-nowarn-bswap-twice     "get ip-dst K; calc add K 0; calc bswap K"
 ok CC-nested             "match ip; match tcp; match tcp-dst 23; drop; end-match; end-match; end-match"
 ok CC-goto-label         "match tcp; goto L; end-match; drop; label L"
 ok CC-loop               "decl N 4; set val N 3; start-loop; calc sub N 1; loop N"

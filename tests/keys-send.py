@@ -10,6 +10,7 @@ A spec is key=value words separated by commas:
     frag6=first|later|last (IPv6 fragment header)
     icmptype=<n> icmpid=<n>  tcpflags=<n> (default 24: PSH ACK; 2: SYN)
     len=<payload bytes>  count=<n>  gap=<seconds>
+    smac=<MAC> (the source MAC, also in an ARP; default the interface's)
 """
 import socket
 import struct
@@ -36,6 +37,8 @@ def build(spec, smac, dmac):
         if w:
             k, v = w.split("=", 1)
             p[k] = v
+    if "smac" in p:
+        smac = mac(p["smac"])
     l3 = p.get("l3", "4")
     proto = p.get("proto", "udp")
     pnum = {"udp": 17, "tcp": 6, "icmp": 1 if l3 == "4" else 58}.get(proto)

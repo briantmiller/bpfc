@@ -42,7 +42,14 @@ for f in $EX/*.bpfc; do
 	done
 done
 
-for n in FA FR FX; do ip netns add $n; ip -n $n link set lo up; done
+# No IPv6 in the namespaces (the suite sends none): a host with IPv6 on
+# would have FA's and FR's kernels send router solicitations and MLD
+# reports, and the counters below would count them (an ARP burst read 43,
+# the collector 23 of 22). Where the sysctl does not exist there is no IPv6.
+for n in FA FR FX; do
+	ip netns add $n; ip -n $n link set lo up
+	ip netns exec $n sysctl -qw net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 2>/dev/null || :
+done
 ip link add fa0 netns FA type veth peer name fr0 netns FR
 for i in 0 1 2; do ip link add fw$i netns FR type veth peer name x$i netns FX; ip -n FR link set fw$i up; ip -n FX link set x$i up; done
 ip -n FA link set fa0 up; ip -n FR link set fr0 up
@@ -53,8 +60,19 @@ X() { ip netns exec FX "$@"; }
 send() { ip netns exec FA python3 -I $SEND fa0 $RMAC "$@"; sleep 0.3; }
 bp() { $BPFC -m $MAPS "$@"; }
 attach() { R $BPFC -m $MAPS -i fr0 -d ingress -p 10 "$@" >/dev/null || test_fail "attach $*"; }
-# counts what passed the example (priority 200 runs only if the example did not drop)
-passed() { R $BPFC -m $MAPS -i fr0 -d ingress -p 200 "count PASS $*" >/dev/null || test_fail "attach counter"; }
+# counts the IPv4 packets that passed the example (priority 200 runs only if
+# the example did not drop), keyed by the fields given; --arp: ARP from
+# $TMAC only. The kernels' own traffic (ARP replies, ICMP errors) stays out of
+# the counts where it can.
+passed() {
+	local m="match ip;" e="end-match"
+	[ "$1" = --arp ] && { m="match arp; match src-mac $TMAC;"; e="end-match; end-match"; shift; }
+	R $BPFC -m $MAPS -i fr0 -d ingress -p 200 "$m count PASS $*; $e" >/dev/null || test_fail "attach counter"
+}
+# The source MAC of the test's ARP burst: not fa0's, so the ARP that FA's
+# kernel sends from fa0 (replies, reachability probes) is another host to
+# storm-control and is not counted.
+TMAC=02:00:00:00:a1:01
 reset() { R $BPFC -i fr0 -c; rm -f $MAPS/[A-Z]*; }
 # stamp '<match ...;>' '<end-match ...>': record when the first and the last
 # frame the matches select arrived (map TS, keys 0 and 1), at priority 5,
@@ -127,9 +145,9 @@ reset
 
 echo "== storm-control: ARP per source MAC"
 attach -f $EX/storm-control.bpfc
-stamp 'match arp;' 'end-match'
-passed src-mac:8
-send l3=arp,count=100
+stamp "match arp; match src-mac $TMAC;" 'end-match; end-match'
+passed --arp src-mac:8
+send l3=arp,smac=$TMAC,count=100
 A=$(dv PASS) M=$(allowed 20 40)
 check "ARP burst of 100: 40-$M pass (${A:-0}, in $(( $(span_ns) / 1000000 )) ms)" [ "${A:-0}" -ge 40 -a "${A:-0}" -le $M ]
 reset
@@ -146,7 +164,7 @@ reset
 
 echo "== flow-sample: whole flows, one in N, both directions"
 R $BPFC -m $MAPS -i fr0 -d ingress -p 10 -s N=4 -s COLLECTOR=fw0 -f $EX/flow-sample.bpfc >/dev/null || test_fail "attach flow-sample"
-X $BPFC -m $MAPS -i x0 -d ingress -p 10 'count MIRR 0' >/dev/null
+X $BPFC -m $MAPS -i x0 -d ingress -p 10 'match udp; count MIRR 0; end-match' >/dev/null   # the copies (not FR's own traffic on fw0)
 specs=(); want=0
 for i in $(seq 1 40); do
 	specs+=(proto=udp,src=10.66.0.1,dst=10.77.0.9,sport=$((3000 + i)),dport=53)

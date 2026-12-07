@@ -256,7 +256,7 @@ A $BPFC -i dpa0 -c
 echo "== map names"
 check "default prefix is dp + 8 base32 characters" sh -c "$GEN -i dpa0 --map-prefix | grep -Eq '^dp[a-z2-7]{8}\$'"
 check "same interface, same prefix; others differ" [ "$($GEN -i dpa0 --map-prefix)" = "$MP_dpa0" -a "$MP_dpa0" != "$MP_dpb0" ]
-check "any name the kernel allows (#, ;, +, 15 bytes)" sh -c "$GEN -i 'a#b;c+d' -o - | grep -q '^# dataplane: version=3 iface=a%23b%3Bc+d prefix=dp' && $GEN -i abcdefghijklmno --map-prefix >/dev/null"
+check "any name the kernel allows (#, ;, +, 15 bytes)" sh -c "$GEN -i 'a#b;c+d' -o - | grep -q '^# dataplane: version=4 iface=a%23b%3Bc+d prefix=dp' && $GEN -i abcdefghijklmno --map-prefix >/dev/null"
 check "':', '%', whitespace, '/' and 16 bytes refused" sh -c "! $GEN -i eth0:1 --map-prefix 2>/dev/null && ! $GEN -i 'e%d' --map-prefix 2>/dev/null && ! $GEN -i 'a b' --map-prefix 2>/dev/null && ! $GEN -i a/b --map-prefix 2>/dev/null && ! $GEN -i abcdefghijklmnop --map-prefix 2>/dev/null"
 check "--prefix limited to 10 characters" sh -c "$GEN -i x0 -P sat1 --map-prefix | grep -qx sat1 && ! $GEN -i x0 -P abcdefghijk --map-prefix 2>/dev/null"
 rm -rf $CONF/names; $GEN -i x0 -o $CONF/names >/dev/null
@@ -269,6 +269,26 @@ check "--remove-maps removes that interface's maps only (v3 and v2 names)" [ ! -
 rm -f $MAPS/dp_x99_tx
 check "bpfc refuses a map name over 31 characters" sh -c "! ip netns exec $NSA $BPFC -m $MAPS -i lo -d egress -p 300 'calc-map add M2345678901234567890123456789012 1 1; continue' >/dev/null 2>&1"
 A $BPFC -i lo -c 2>/dev/null
+
+echo "== --upgrade"
+# Programs of an older version (their header says version=3, and they use
+# calc hton, which bpfc 0.2.0 removed) are regenerated from their header:
+# the result is what a fresh run with the same settings writes.
+U=$CONF/upgrade; rm -rf $U; mkdir -p $U/etc/interfaces.d $U/fresh
+for args in "-i up0 --profile leo" \
+            "-i up1 -b 200 --carrier udp --peer 192.0.2.7:5000 --protect 10.2.0.0/16,10.3.0.0/16 --local-address 198.51.100.1 --link-rate 50m --rtt 600ms --fec-k 6" \
+            "-i up2 --carrier udp-inline --protect 0.0.0.0/0 --probe-rate 2 --arq-with-fec off"; do
+	$GEN $args -o $U/etc/interfaces.d >/dev/null; $GEN $args -o $U/fresh >/dev/null
+done
+for f in $U/etc/interfaces.d/*/*/*.bpfc; do
+	sed -i '2s/version=4 /version=3 /; 3a calc hton X 16;' "$f"
+done
+check "old programs do not compile any more"   sh -c "! $BPFC -T -i lo -d egress -f $U/etc/interfaces.d/up0/egress/100.bpfc >/dev/null 2>&1"
+check "--upgrade regenerates each interface"   sh -c "BPFC_ETC=$U/etc $GEN --upgrade | grep -c '^upgraded up[012] (dataplane version 3 -> 4' | grep -qx 3"
+check "the result is a fresh run's, file for file" diff -r $U/etc/interfaces.d $U/fresh
+check "a second --upgrade has nothing to do"   sh -c "[ -z \"\$(BPFC_ETC=$U/etc $GEN --upgrade)\" ]"
+check "upgraded programs compile"              sh -c "for f in $U/etc/interfaces.d/*/*/*.bpfc; do case \$f in */egress/*) d=egress;; *) d=ingress;; esac; $BPFC -T -i lo -d \$d -f \$f >/dev/null 2>&1 || exit 1; done"
+rm -rf $U
 
 echo "== dataplane: clean link"
 install $NSA dpa0 && install $NSB dpb0

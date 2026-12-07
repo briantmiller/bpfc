@@ -83,7 +83,10 @@ $SEND src=127.1.0.14,id=400,mf=1 src=127.1.0.14,id=400,mf=1 src=127.1.0.14,id=40
 $SEND proto=tcp,src=127.1.0.15,id=500,data=a proto=tcp,src=127.1.0.15,id=500,data=b proto=tcp,src=127.1.0.15,id=501 proto=tcp,src=127.1.0.15,id=501
 $SEND proto=icmp,src=127.1.0.16,df=1,id=0 proto=icmp,src=127.1.0.16,df=1,id=0 proto=icmp,src=127.1.0.16,id=0 proto=icmp,src=127.1.0.16,id=0 proto=icmp,src=127.1.0.16,df=1,id=9 proto=icmp,src=127.1.0.16,df=1,id=9
 check "counters: duplicates"   is I_lo 1 4     # udp 100, tcp 501, icmp id 0 without DF, icmp id 9
-check "counters: fragments"    is I_lo 6 4
+# the two first fragments (MF): the later ones (offset 10) have no UDP header,
+# so match udp-dst does not hand them to dedup (it used to read their data as
+# a port)
+check "counters: fragments"    is I_lo 6 2
 check "counters: atomic ID 0"  is I_lo 7 2
 check "counters: replaced"     is I_lo 8 2     # udp 200, tcp 500
 check "counters: checked"      is I_lo 0 14

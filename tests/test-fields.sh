@@ -89,7 +89,11 @@ trap cleanup EXIT
 cleanup; T=$(mktemp -d)
 
 cc -O2 -Wall -o "$T/run" tests/prog-test-run.c || { test_fail "fields: build prog-test-run"; tests_exit; }
-ip netns add $NS && ip -n $NS link add vt0 type veth peer name vt1 && ip -n $NS link set vt0 up && ip -n $NS link set vt1 up ||
+# The veth stays down: BPF_PROG_TEST_RUN needs no link, and a link that is
+# up brings the kernel's own IPv6 (router solicitations, MLD reports from
+# vt1) to vt0, where the program ran on them and overwrote the results
+# (ip6-src read fe80::..., arp-htype 0x6000), at random.
+ip netns add $NS && ip -n $NS link add vt0 type veth peer name vt1 ||
 	{ test_skip "fields: no veth in a namespace"; tests_exit; }
 mkdir -p "$MAPS" && mount -t bpf bpf "$MAPS" || { test_fail "fields: mount bpffs on $MAPS"; tests_exit; }
 

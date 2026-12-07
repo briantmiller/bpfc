@@ -109,7 +109,7 @@ check "-H seed changes the key" [ "$(H hash 64 seed 1 $FWD)" != "$(H hash 64 $FW
 check "-H rejects a missing value" sh -c "! $BPFC -H 'hash 64 ip-src' 2>/dev/null"
 
 echo "== keys from packets equal bpfc -H"
-PROG='array-map KH 32; array-map KF 32; array-map KS 32; array-map KR 32; array-map KP 32; array-map KQ 32;
+PROG='decl I 4; array-map KH 32; array-map KF 32; array-map KS 32; array-map KR 32; array-map KP 32; array-map KQ 32;
 array-map KB 32; array-map KN 32; array-map KX 32; array-map KM 32; array-map KA 32;
 array-map KH6 32; array-map KS6 32; array-map KP6 32;
 match ip;
@@ -194,7 +194,7 @@ match port 9201; calc-map add V6C 1 1; end-match;
 match host fd88::7; calc-map add V6C 2 1; end-match;
 match net fd99::/16; calc-map add V6C 3 1; end-match;
 match dscp ef; calc-map add V6C 4 1; end-match;
-match icmp6; calc-map add V6C 5 1; end-match;
+match icmp6; get ip6-flow F; calc-map add V6I %F 1; end-match;
 if ip6-src in P6 V; calc-map add V6C %V 1; end-if;
 match ip6; match dst-port 9202; get src-port SP; set map V6C 6 %SP; get dscp D; set map V6C 7 %D; set dscp af41; end-match; end-match;
 continue' >/dev/null || test_fail "IPv6 program attaches"
@@ -214,7 +214,12 @@ check "match port: IPv6 behind a hop-by-hop header ($(( $(v V6C 1) )))" [ $(( $(
 check "match host: an IPv6 destination ($(( $(v V6C 2) )))" [ $(( $(v V6C 2) )) -eq 1 ]
 check "match net: an IPv6 source prefix ($(( $(v V6C 3) )))" [ $(( $(v V6C 3) )) -eq 1 ]
 check "match dscp ef: the traffic class ($(( $(v V6C 4) )))" [ $(( $(v V6C 4) )) -eq 1 ]
-check "match icmp6 ($(( $(v V6C 5) )))" [ $(( $(v V6C 5) )) -eq 1 ]
+# Counted by flow label: the test frames carry labels 1-7 (the ICMPv6 one 7),
+# while the kernel's own ICMPv6 from ka0 (router solicitations and MLD
+# reports, sent at random times in the first seconds after link-up) has
+# label 0, so it is left out instead of making the count 2.
+I6=$(for k in 1 2 3 4 5 6 7; do printf '%d:%d ' $k $(( $(v V6I $k) )); done)
+check "match icmp6: only the ICMPv6 frame (${I6% })" [ "$I6" = "1:0 2:0 3:0 4:0 5:0 6:0 7:1 " ]
 check "IPv6 prefix map: longest match (/64: $(( $(v V6C 10) )), /112: $(( $(v V6C 11) )))" [ $(( $(v V6C 10) )) -eq 5 -a $(( $(v V6C 11) )) -eq 1 ]
 check "-r lists IPv6 prefixes" sh -c "$BPFC -m $MAPS -r P6 | grep -qx 'fd88::8:0/112 11'"
 eqk "get src-port, IPv6" "$(v V6C 6)" "$(printf 0x%016x 4321)"
