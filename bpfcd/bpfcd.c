@@ -246,11 +246,28 @@ static void save_error_log(const struct slot *s, const struct run_result *r, con
     FILE *f = fopen(path, "w");
     if (!f) { logmsg(LOG_LVL_WARN, "cannot write %s: %s", path, strerror(errno)); return; }
     time_t now = time(NULL);
-    fprintf(f, "# bpfc failure for %s %s priority %d\n# file: %s\n# time: %s# reason: %s\n\n",
+    fprintf(f, "# bpfc %s for %s %s priority %d\n# file: %s\n# time: %s# reason: %s\n\n",
+            strncmp(summary, "warning: ", 9) ? "failure" : "warnings",
             s->iface, dir_name(s->dir), s->prio, s->path, ctime(&now), summary);
     if (r && r->out) fwrite(r->out, 1, r->outlen, f);
     if (r && r->outlen >= MAX_CAPTURE) fprintf(f, "\n[output truncated at %d bytes]\n", MAX_CAPTURE);
     fclose(f);
+}
+
+/* The "Warning:" lines bpfc printed for a program it compiled: how many,
+ * and the first one (without "Warning: ") in first. */
+static int count_warnings(const char *out, char *first, size_t len) {
+    int n = 0;
+    first[0] = '\0';
+    for (const char *p = out; p && *p;) {
+        const char *nl = strchr(p, '\n');
+        size_t l = nl ? (size_t)(nl - p) : strlen(p);
+        if (l > 9 && !strncmp(p, "Warning: ", 9)) {
+            if (!n++) snprintf(first, len, "%.*s", (int)(l - 9), p + 9);
+        }
+        p = nl ? nl + 1 : NULL;
+    }
+    return n;
 }
 
 static void clear_error_log(const struct slot *s) {
@@ -421,11 +438,26 @@ static void install_slot(struct slot *s, const char *why) {
         s->ifindex = ifindex;
         s->installed_at = time(NULL);
         s->dirty = 0;
-        set_status(s, ST_INSTALLED, NULL);
-        clear_error_log(s);
+        /* Warnings (a language rule the program breaks, such as a calc
+         * bswap that 0.1.x needed): installed, with the first warning as
+         * its note and bpfc's output kept for bpfcctl show. */
+        char first[400], note[512];
+        int nw = count_warnings(r.out, first, sizeof(first));
+        if (nw) {
+            snprintf(note, sizeof(note), "warning: %s%s", first, nw > 1 ? " (and more: bpfcctl show)" : "");
+            set_status(s, ST_INSTALLED, note);
+            save_error_log(s, &r, note);
+        } else {
+            set_status(s, ST_INSTALLED, NULL);
+            clear_error_log(s);
+        }
         logmsg(LOG_LVL_INFO, "%s %s prio %d: installed %s%s%s%s (%s; prog id %u, tag %s, %u insns)",
                s->iface, dir_name(s->dir), s->prio, s->path, s->name[0] ? " \"" : "", s->name,
                s->name[0] ? "\"" : "", why, s->prog_id, s->tag, s->insns);
+        if (nw)
+            logmsg(LOG_LVL_WARN, "%s %s prio %d: %d warning%s from bpfc: %s (details: bpfcctl show %s %s %d)",
+                   s->iface, dir_name(s->dir), s->prio, nw, nw > 1 ? "s" : "", first,
+                   s->iface, dir_name(s->dir), s->prio);
         free(r.out);
         return;
     }
@@ -990,7 +1022,8 @@ static void adopt_previous_state(void) {
             s->dirty = 0;
             s->status = o->status;          /* installed, or failed-kept */
             s->on_failure = o->on_failure;
-            snprintf(s->error, sizeof(s->error), "%s", o->status == ST_KEPT ? o->error : "");
+            snprintf(s->error, sizeof(s->error), "%s",
+                     o->status == ST_KEPT || !strncmp(o->error, "warning: ", 9) ? o->error : "");
             adopted++;
         } else if (!s || !s->seen) {
             logmsg(LOG_LVL_INFO, "%s %s prio %d: %s was removed while bpfcd was stopped",

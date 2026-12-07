@@ -173,7 +173,7 @@ if ACT eq 1;
   calc add ST %T;
   set val T %ST;
   calc rsh T 52;
-  set val SQ %T;
+  set val SQ %T[-4:];
   calc and SQ 0xF;
   calc rsh T 4;
   calc and T 0xF;

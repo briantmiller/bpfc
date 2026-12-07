@@ -123,9 +123,17 @@ endef
 # with the same settings and their neighbor maps deleted (MAC keys changed
 # form), then bpfcd reloads them.
 # opkg has no separate upgrade hook; on a fresh install there is nothing to do.
+# Upgrade: regenerate generated programs, then list the programs that
+# fail or warn with the new bpfc (bpfcctl check; --once: not twice).
+define Package/bpfc/postinst
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || /usr/sbin/bpfcctl check --once || true
+exit 0
+endef
+
 define Package/bpfc-programs/postinst
 #!/bin/sh
-[ -n "$${IPKG_INSTROOT}" ] || /usr/sbin/bpfc-linkcap-gen --upgrade || true
+[ -n "$${IPKG_INSTROOT}" ] || /usr/sbin/bpfcctl check --once || true
 exit 0
 endef
 

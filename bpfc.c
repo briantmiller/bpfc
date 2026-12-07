@@ -212,6 +212,77 @@ static void emit_load_operand(int reg, const char *arg);
 static void emit_field_slice_r2(const char *var);
 static int valid_mac(const char *s);
 uint64_t mac_number(const char *m);
+/* A number as the language writes it: decimal, 0x hex (0 octal), optionally
+ * negative (two's complement), or a MAC (a 48-bit number). 0 if s is
+ * anything else ("abc", "12abc" and "10.1.2.3" used to read as 0, 12 and
+ * 10). */
+static int parse_literal(const char *s, uint64_t *out) {
+    if (valid_mac(s)) { *out = mac_number(s); return 1; }
+    const char *p = s;
+    int neg = *p == '-';
+    if (neg) p++;
+    if (!isdigit((unsigned char)*p)) return 0;
+    errno = 0;
+    char *end;
+    unsigned long long v = strtoull(p, &end, 0);
+    if (*end || errno) return 0;
+    *out = neg ? (uint64_t)0 - v : v;
+    return 1;
+}
+/* parse_literal, or stop with an error naming the command */
+static uint64_t literal_or_die(const char *what, const char *s) {
+    uint64_t v;
+    if (!parse_literal(s, &v)) {
+        fprintf(stderr, "Error: %s: '%s' is not a number (write decimal, 0x hex or a MAC; "
+                        "an IPv4 address in hex, 10.1.2.3 = 0x0a010203)\n", what, s);
+        exit(1);
+    }
+    return v;
+}
+/* The size in bytes of what get stores for a field (bytes N: N), or 0 for
+ * a field this table does not know (its own code decides). An undeclared
+ * variable is declared at this size; a smaller one is an error. */
+static int get_field_width(const char *f, char **tok, int t) {
+    static const struct { const char *f; int w; } W[] = {
+        {"dst-mac",6},{"src-mac",6},{"arp-sha",6},{"arp-tha",6},
+        {"ip6-src",16},{"ip6-dst",16},
+        {"eth-proto",2},{"vlan-id",2},{"arp-htype",2},{"arp-ptype",2},{"arp-oper",2},
+        {"arp-hlen",1},{"arp-plen",1},{"arp-spa",4},{"arp-tpa",4},
+        {"mpls-label",4},{"mpls-bos",1},
+        {"ip-src",4},{"ip-dst",4},{"ip-tos",1},{"ip-len",2},{"ip-frag",2},{"ip-ident",2},{"ip-proto",1},
+        {"ip-ttl",1},{"dscp",1},{"ecn",1},
+        {"ip6-proto",1},{"ip6-tclass",1},{"ip6-flow",4},
+        {"gre-proto",2},{"gre-key",4},
+        {"tcp-src",2},{"tcp-dst",2},{"udp-src",2},{"udp-dst",2},{"src-port",2},{"dst-port",2},
+        {"icmp-type",1},{"icmp-code",1},{"icmp-id",2},
+        {"tcp-flags",1},{"tcp-seq",4},{"tcp-ack",4},{"tcp-win",2},{"tcp-hlen",1},
+        {"l4-off",2},{"payload-off",2},{"payload-len",2},{"l4-proto",1},{"frag-off",2},
+        {"protocol",2},{"len",4},{"queue",2},{"skb-mark",4},{"skb-priority",4},{"skb-hash",4},
+        {"skb-cb",4},{"skb-ifindex",4},{"skb-ingress",4},{"gso-segs",4},{"dev-type",2},
+        {"tstamp",8},{"time",8},{"cpu",4},{"random",4},{"flow-key",8},
+    };
+    if (!strcmp(f, "bytes")) { int n = t > 3 ? atoi(tok[3]) : 0; return n >= 1 && n <= 8 ? n : 0; }
+    for (unsigned i = 0; i < sizeof(W) / sizeof(W[0]); i++) if (!strcmp(W[i].f, f)) return W[i].w;
+    return 0;
+}
+/* A field read from the packet's own bytes (not skb metadata, a computed
+ * offset or a clock): 0.1.x byte-swapped these wrongly in some cases, and
+ * programs added calc bswap to undo it. */
+static int is_wire_field(const char *f) {
+    static const char *not_wire[] = {"protocol", "len", "queue", "skb-mark", "skb-priority", "skb-hash",
+        "skb-cb", "skb-ifindex", "skb-ingress", "gso-segs", "dev-type", "tstamp", "time", "cpu", "random",
+        "flow-key", "vlan-id", "l4-off", "payload-off", "payload-len", "l4-proto", "frag-off", "tcp-hlen",
+        "bytes", NULL};
+    for (int i = 0; not_wire[i]; i++) if (!strcmp(f, not_wire[i])) return 0;
+    return 1;
+}
+/* does v (negative when the literal was) fit a variable of size bytes? */
+static int literal_fits(const char *s, uint64_t v, int size) {
+    if (size >= 8) return 1;
+    int bits = 8 * size;
+    if (s[0] == '-') return (int64_t)v >= -((int64_t)1 << (bits - 1));
+    return v <= (((uint64_t)1 << bits) - 1);
+}
 
 /* --- Map Tracking (Symbol Table) --- */
 #define MAX_MAPS 16
@@ -261,6 +332,7 @@ struct { char name[32];
     int slot;      /* stack bytes it occupies: 8, or 16 for a 16-byte (IPv6) value */
     int free;
     int width;     /* bytes a slice [a:b] counts, when not size: 6 for a MAC (an 8-byte slot holding a 48-bit number) */
+    char from[16]; /* the packet field get stored in it, until another command names it (calc bswap warning) */
     } vars[MAX_VARS];
 int num_vars = 0;
 int next_var_offset = VAR_TOP;   /* bottom of the variables (and of any scratch in use) */
@@ -273,6 +345,33 @@ int num_jumps = 0;
 #define MAX_BLOCKS 512
 int block_jump_counts[MAX_BLOCKS];
 int num_blocks = 0;
+/* What opened each block ('i' if, 'm' match), whether it has had its else,
+ * and where it was opened: set by process_cmd_list after the command that
+ * pushed it. */
+static char block_kind[MAX_BLOCKS], block_else[MAX_BLOCKS], block_then_term[MAX_BLOCKS];
+/* the last command was an end-* closing a block whose two branches both end
+ * the packet, so nothing can follow it */
+static int term_by_block;
+static const char *block_file[MAX_BLOCKS];
+static int block_line[MAX_BLOCKS];
+/* The command being compiled (defined with process_cmd_list) */
+static const char *cur_cmd_file;
+static int cur_cmd_line;
+static char cur_cmd_text[256];
+/* "file:line" of block k for messages, or "" */
+static const char *block_where(int k) {
+    static char buf[300];
+    if (k < 0 || !block_file[k]) return "";
+    snprintf(buf, sizeof(buf), " (opened at %s:%d)", block_file[k], block_line[k]);
+    return buf;
+}
+/* A warning, with the location of the command it is about */
+static void warn_cmd(const char *msg) {
+    fflush(stdout);
+    fprintf(stderr, "Warning: %s\n", msg);
+    if (cur_cmd_file) fprintf(stderr, "  at %s:%d: %s\n", cur_cmd_file, cur_cmd_line, cur_cmd_text);
+    else if (cur_cmd_text[0]) fprintf(stderr, "  in: %s\n", cur_cmd_text);
+}
 
 #define MAX_SAFETY_JUMPS 4096
 int safety_jump_indices[MAX_SAFETY_JUMPS];
@@ -896,6 +995,16 @@ int allocate_var(const char *name, int size) {
             return vars[i].stack_off;
     }
 
+    // A new name: a letter or _, then letters, digits and _ ("9V" and
+    // "a-b" used to be accepted, and could not be used as %9V in a
+    // comparison or a slice)
+    int ok = isalpha((unsigned char)name[0]) || name[0] == '_';
+    for (const char *q = name; ok && *q; q++) ok = isalnum((unsigned char)*q) || *q == '_';
+    if (!ok || strlen(name) > 31) {
+        fprintf(stderr, "Error: '%s' is not a variable name: a letter or _, then letters, digits or _ (at most 31)\n", name);
+        exit(1);
+    }
+
     // A 16-byte value (an IPv6 address) takes two 8-byte slots; anything
     // else one.
     int slot = size > 8 ? 16 : 8;
@@ -915,6 +1024,7 @@ int allocate_var(const char *name, int size) {
             strncpy(vars[i].name, name, 31);
             vars[i].size = size;
             vars[i].width = 0;
+            vars[i].from[0] = 0;
             for (int b = 0; b < vars[i].slot; b += 8)
                 emit(BPF_ST_MEM(BPF_DW, BPF_REG_10, vars[i].stack_off + b, 0));
             return vars[i].stack_off;
@@ -931,6 +1041,7 @@ int allocate_var(const char *name, int size) {
     }
     next_var_offset -= slot;
     memset(vars[num_vars].name, 0, sizeof(vars[num_vars].name));
+    vars[num_vars].from[0] = 0;
     strncpy(vars[num_vars].name, name, 31);
     vars[num_vars].size = size;
     vars[num_vars].slot = slot;
@@ -981,11 +1092,17 @@ static int chunk_index(const int *sizes, int n, const char *what) {
 }
 
 void compile_free_var(const char *name) {
+    int found = 0;
     for (int i = 0; i < num_vars; i++) {
         if (!vars[i].free && strcmp(vars[i].name, name) == 0) {
 	    vars[i].free = 1;
+	    found = 1;
 	    break;
         }
+    }
+    if (!found) {
+        fprintf(stderr, "Error: free %s: no variable %s is declared (never declared, or freed already)\n", name, name);
+        exit(1);
     }
     /*
      * Give back stack space held by freed variables at the top of the stack.
@@ -1373,6 +1490,16 @@ void compile_debug_log(const char *msg) {
  * Emits bytecode to initialize a variable to zero.
  */
 void compile_decl_var(const char *name, int size) {
+    for (int i = 0; i < num_vars; i++)
+        if (!vars[i].free && strcmp(vars[i].name, name) == 0) {
+            int had = vars[i].width ? vars[i].width : vars[i].size;
+            if (had != size) {
+                fprintf(stderr, "Error: decl %s %d: %s is already declared with %d bytes (it used to keep "
+                                "them silently); free %s first, or use another name\n", name, size, name, had, name);
+                exit(1);
+            }
+            break;
+        }
     if (size == 6) {                 /* a MAC: 48-bit number in an 8-byte slot */
         int v_off = allocate_mac_var(name);
         emit(BPF_ST_MEM(BPF_DW, BPF_REG_10, v_off, 0));
@@ -1410,7 +1537,23 @@ void compile_math(int op, const char *d_var, const char *s_val) {
         /* An immediate is a signed 32-bit field: a constant above 0x7fffffff
          * (8000000000, 0xffffffff, ...) used to be truncated or sign-extended.
          * Those go through a register (ld_imm64); small ones are unchanged. */
-        unsigned long long v = strtoull(s_val, NULL, 0);
+        static const struct { int op; const char *name; } N[] = {
+            {BPF_ADD,"add"},{BPF_SUB,"sub"},{BPF_MUL,"mul"},{BPF_DIV,"div"},{BPF_OR,"or"},{BPF_AND,"and"},
+            {BPF_LSH,"lsh"},{BPF_RSH,"rsh"},{BPF_MOD,"mod"},{BPF_XOR,"xor"}};
+        const char *nm = "";
+        for (unsigned i = 0; i < sizeof(N) / sizeof(N[0]); i++) if (N[i].op == op) nm = N[i].name;
+        char what[160];
+        snprintf(what, sizeof(what), "calc %s %s %s", nm, d_var, s_val);
+        unsigned long long v = literal_or_die(what, s_val);
+        if ((op == BPF_DIV || op == BPF_MOD) && v == 0) {
+            fprintf(stderr, "Error: %s: %s by 0 (the kernel would refuse the program)\n",
+                    what, op == BPF_DIV ? "division" : "remainder");
+            exit(1);
+        }
+        if ((op == BPF_LSH || op == BPF_RSH) && v >= 64) {
+            fprintf(stderr, "Error: %s: a shift by 0 to 63 bits (the kernel would refuse %s)\n", what, s_val);
+            exit(1);
+        }
         if (v <= 0x7fffffffULL || v >= 0xffffffff80000000ULL) {   /* sign-extends to itself */
             emit(((struct bpf_insn){.code=BPF_ALU64|op|BPF_K, .dst_reg=BPF_REG_1, .imm=(int32_t)v}));
         } else {
@@ -1432,6 +1575,15 @@ void compile_math_not(const char *var) {
 
 void compile_math_bswap(const char *var, int bits) {
     int d_off = get_var_offset(var), d_sz = get_var_size(var);
+    for (int i = 0; i < num_vars; i++)
+        if (!vars[i].free && !strcmp(vars[i].name, var[0] == '%' ? var + 1 : var) && vars[i].from[0]) {
+            char msg[400];
+            snprintf(msg, sizeof(msg), "calc bswap %s: %s holds %s as get stored it, already in host byte order, "
+                     "so this reverses it. bpfc 0.1.x needed a bswap here to undo a byte-order bug; 0.2.0 does not: "
+                     "remove it", var, vars[i].name, vars[i].from);
+            warn_cmd(msg);
+            vars[i].from[0] = 0;
+        }
     if (d_sz==1) emit(BPF_LDX_MEM(BPF_B, BPF_REG_1, BPF_REG_10, d_off));
     else if (d_sz==2) emit(BPF_LDX_MEM(BPF_H, BPF_REG_1, BPF_REG_10, d_off));
     else if (d_sz==4) emit(BPF_LDX_MEM(BPF_W, BPF_REG_1, BPF_REG_10, d_off));
@@ -1923,8 +2075,25 @@ static void emit_ld_host(int slot, int size) {
 #endif
 }
 
-/* IPv4 check and L4 offset (14 + IHL * 4) into PS_L4; R1 = L4 offset */
-static void emit_l4_offset(jlist_t *fail) {
+/* IPv4 check and L4 offset (14 + IHL * 4) into PS_L4; R1 = L4 offset.
+ * With proto >= 0, also the IP protocol, and that the packet is not a later
+ * fragment (which has no L4 header): otherwise fail. */
+static void emit_l4_offset_p(jlist_t *fail, int proto) {
+    if (proto >= 0) {
+        emit_ld_pkt(0, pkt_off(23), 1, PS_BYTES, fail);
+        emit(BPF_LDX_MEM(BPF_B, BPF_REG_1, BPF_REG_10, PS_BYTES));
+        jl_add(fail);
+        emit(((struct bpf_insn){.code=BPF_JMP|BPF_JNE|BPF_K, .dst_reg=BPF_REG_1, .imm=proto}));
+        emit_ld_pkt(0, pkt_off(20), 1, PS_BYTES, fail);           /* flags and offset, high byte */
+        emit(BPF_LDX_MEM(BPF_B, BPF_REG_1, BPF_REG_10, PS_BYTES));
+        emit(BPF_ALU64_IMM(BPF_AND, BPF_REG_1, 0x1F));
+        jl_add(fail);
+        emit(((struct bpf_insn){.code=BPF_JMP|BPF_JNE|BPF_K, .dst_reg=BPF_REG_1, .imm=0}));
+        emit_ld_pkt(0, pkt_off(21), 1, PS_BYTES, fail);           /* offset, low byte */
+        emit(BPF_LDX_MEM(BPF_B, BPF_REG_1, BPF_REG_10, PS_BYTES));
+        jl_add(fail);
+        emit(((struct bpf_insn){.code=BPF_JMP|BPF_JNE|BPF_K, .dst_reg=BPF_REG_1, .imm=0}));
+    }
     emit_ld_pkt(0, pkt_off(14), 1, PS_BYTES, fail);
     emit(BPF_LDX_MEM(BPF_B, BPF_REG_1, BPF_REG_10, PS_BYTES));
     emit(BPF_MOV64_REG(BPF_REG_2, BPF_REG_1));
@@ -1938,6 +2107,7 @@ static void emit_l4_offset(jlist_t *fail) {
     emit(BPF_ALU64_IMM(BPF_ADD, BPF_REG_1, l3off));
     emit(BPF_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_1, PS_L4));
 }
+static void emit_l4_offset(jlist_t *fail) { emit_l4_offset_p(fail, -1); }
 
 /*
  * IPv4 L4 fields (ports, TCP flags, ICMP type, GRE) used to be read at fixed
@@ -1948,6 +2118,11 @@ static void emit_l4_offset(jlist_t *fail) {
  */
 #define L4OFF_FLAG 0x10000
 #define L4OFF(n)   (L4OFF_FLAG | (n))
+/* L4OFFP: the same, only for IP protocol p (and not a later fragment); for
+ * the tcp-*, udp-*, icmp-* and tcp-flags fields */
+#define L4OFFP(n, p) (L4OFF_FLAG | (((p) + 1) << 8) | (n))
+#define L4REL(off)   ((off) & 0xFF)
+#define L4PROTO(off) ((((off) >> 8) & 0xFF) - 1)
 #define OFF_R2     0x20000
 static int is_l4off(int off) { return (off & L4OFF_FLAG) != 0; }
 
@@ -1956,9 +2131,9 @@ void add_safety_jump();
 
 /* R2 = L4 header offset + rel, or (not IPv4, short packet) a block jump:
  * the enclosing match does not match. */
-static void emit_l4_r2_or_nomatch(int rel) {
+static void emit_l4_r2_or_nomatch(int rel, int proto) {
     jlist_t fail = {0};
-    emit_l4_offset(&fail);
+    emit_l4_offset_p(&fail, proto);
     emit(BPF_MOV64_REG(BPF_REG_2, BPF_REG_1));
     if (rel) emit(BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, rel));
     int j_ok = prog_idx;
@@ -2003,12 +2178,12 @@ void compile_get_field(int base_offset, int extract_size, const char *var) {
     int l4 = is_l4off(base_offset);
     jlist_t l4fail = {0};
     if (l4) {
-        emit_l4_offset(&l4fail);
+        emit_l4_offset_p(&l4fail, L4PROTO(base_offset));
         emit(BPF_MOV64_REG(BPF_REG_2, BPF_REG_1));
-        if (base_offset & 0xFFFF) emit(BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, base_offset & 0xFFFF));
+        if (L4REL(base_offset)) emit(BPF_ALU64_IMM(BPF_ADD, BPF_REG_2, L4REL(base_offset)));
     }
     if (!l4 && base_offset != OFF_R2) base_offset = pkt_off(base_offset);
-    int max_off = l4 ? l3off + 60 + (base_offset & 0xFFFF) : base_offset == OFF_R2 ? l3off + 72 : base_offset + 8;
+    int max_off = l4 ? l3off + 60 + L4REL(base_offset) : base_offset == OFF_R2 ? l3off + 72 : base_offset + 8;
 
     // 1. Load context data pointers
     // In XDP, offsetof(struct xdp_md, data) == 0, data_end == 4.
@@ -2297,7 +2472,7 @@ void compile_goto(const char *name) {
 }
 
 void compile_match_core(int offset, int size, uint32_t exp, uint32_t mask, const char *var) {
-    if (is_l4off(offset)) emit_l4_r2_or_nomatch(offset & 0xFFFF);
+    if (is_l4off(offset)) emit_l4_r2_or_nomatch(L4REL(offset), L4PROTO(offset));
     else if (offset != OFF_R2) emit(BPF_MOV64_IMM(BPF_REG_2, pkt_off(offset)));
     emit(BPF_MOV64_REG(BPF_REG_1, BPF_REG_6));
 
@@ -2481,7 +2656,7 @@ void compile_match_port_range(int off, uint16_t min_p, uint16_t max_p) {
         return;
     }
 
-    if (is_l4off(off)) emit_l4_r2_or_nomatch(off & 0xFFFF);
+    if (is_l4off(off)) emit_l4_r2_or_nomatch(L4REL(off), L4PROTO(off));
     else emit(BPF_MOV64_IMM(BPF_REG_2, pkt_off(off)));
     emit(BPF_MOV64_REG(BPF_REG_1, BPF_REG_6));
 
@@ -2725,7 +2900,9 @@ void compile_match_var(const char *var1_name, const char *op, const char *var2_o
         emit(((struct bpf_insn){.code = jmp_class | jmp_opcode | BPF_X, .dst_reg = BPF_REG_1, .src_reg = BPF_REG_2, .off = 0, .imm = 0}));
     } else {
         /* a number, or a MAC (as a number, like get src-mac stores it) */
-        uint64_t imm = valid_mac(var2_or_val) ? mac_number(var2_or_val) : strtoull(var2_or_val, NULL, 0);
+        char what[160];
+        snprintf(what, sizeof(what), "compare %s with %s", var1_name, var2_or_val);
+        uint64_t imm = literal_or_die(what, var2_or_val);
         int is_neg = var2_or_val[0] == '-';
         if (v1_sz <= 4 && !is_neg && imm > 0xFFFFFFFFULL) {
             fprintf(stderr, "Error: %s is %d bytes; %s does not fit\n", var1_name, v1_sz, var2_or_val);
@@ -3211,9 +3388,10 @@ void compile_set_ip_field16(int offset, uint16_t new_val, const char *var) {
  * message got a wrong checksum.) Stack scratch: -4 old word, -8 new word.
  */
 void compile_set_icmp_type(uint8_t type, const char *var) {
-    /* type/code word and checksum in the ICMP header, at any IHL; not IPv4: unchanged */
+    /* type/code word and checksum in the ICMP header, at any IHL; not IPv4
+     * ICMP (or a later fragment): unchanged */
     jlist_t skip = {0};
-    emit_l4_offset(&skip);
+    emit_l4_offset_p(&skip, 1);
     emit_ld_pkt(PS_L4, 0, 2, -4, &skip);
 
     emit(BPF_LDX_MEM(BPF_H, BPF_REG_1, BPF_REG_10, -4));
@@ -3246,10 +3424,11 @@ void compile_set_icmp_type(uint8_t type, const char *var) {
 void compile_l4_csum(int is_udp, const char *var, int l3off, int maxlen);
 
 void compile_set_l4_port(int is_udp, int is_dst, uint16_t p, const char *var) {
-    /* offsets into the L4 header (any IHL); not IPv4: nothing is changed */
+    /* offsets into the L4 header (any IHL); not IPv4 TCP (UDP), or a later
+     * fragment: nothing is changed */
     int off = is_dst ? 2 : 0, coff = is_udp ? 6 : 16;
     jlist_t skip = {0};
-    emit_l4_offset(&skip);                                         /* PS_L4 */
+    emit_l4_offset_p(&skip, is_udp ? 17 : 6);                       /* PS_L4 */
     if (var) {
         emit(BPF_LDX_MEM(BPF_H, BPF_REG_1, BPF_REG_10, get_var_offset(var)));
 #if defined(HOST_LITTLE_ENDIAN)
@@ -4139,6 +4318,17 @@ static void compile_set_var_whole(const char *dst_var, const char *src_val) {
     if (src_val[0] == '%') {
         int s_off = get_var_offset(src_val);
         int s_sz = get_var_size(src_val);
+        /* (the compiler's own __ variables take what they need on purpose) */
+        if (get_var_width(src_val) > get_var_width(dst_var) && d_sz != 16 && strncmp(dst_var, "__", 2)) {
+            /* a warning, not an error: keeping the low bytes on purpose (a
+             * 32-bit tick from get time) is common, and the slice says so */
+            int dw = get_var_width(dst_var);
+            char msg[400];
+            snprintf(msg, sizeof(msg), "set val %s %s: %s is %d bytes and %s only %d, so only the low %d "
+                     "bytes are kept; write %s[-%d:] to keep them on purpose (no warning), or declare %s larger",
+                     dst_var, src_val, src_val + 1, get_var_width(src_val), dst_var, dw, dw, src_val, dw, dst_var);
+            warn_cmd(msg);
+        }
 
         // Load the source variable into R1 based on its physical size
         if (s_sz == 1) emit(BPF_LDX_MEM(BPF_B, BPF_REG_1, BPF_REG_10, s_off));
@@ -4153,7 +4343,17 @@ static void compile_set_var_whole(const char *dst_var, const char *src_val) {
         else emit(BPF_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_1, d_off));
     } else {
         // Immediate value assignment: a number, or a MAC as a number
-        uint64_t imm = valid_mac(src_val) ? mac_number(src_val) : strtoull(src_val, NULL, 0);
+        char what[160];
+        snprintf(what, sizeof(what), "set val %s %s", dst_var, src_val);
+        uint64_t imm = literal_or_die(what, src_val);
+        int d_w = get_var_width(dst_var);
+        if (!literal_fits(src_val, imm, d_w)) {
+            fprintf(stderr, "Error: %s: %s is %d byte%s (0 to %llu), so %s does not fit "
+                            "(it used to be cut to the low bytes); declare %s larger\n",
+                    what, dst_var, d_w, d_w == 1 ? "" : "s",
+                    (unsigned long long)((((uint64_t)1) << (8 * d_w)) - 1), src_val, dst_var);
+            exit(1);
+        }
 
         // Store immediate into destination variable
         // (Note: BPF_ST_MEM is strictly limited to 32-bit immediate writes.
@@ -5883,7 +6083,7 @@ static void emit_load_operand(int reg, const char *arg) {
         else if (sz == 4) emit(BPF_LDX_MEM(BPF_W, reg, BPF_REG_10, off));
         else emit(BPF_LDX_MEM(BPF_DW, reg, BPF_REG_10, off));
     } else {
-        unsigned long long v = strtoull(arg, NULL, 0);
+        unsigned long long v = literal_or_die("operand", arg);
         if (v > 0x7fffffffULL) {
             /* 64-bit immediate load (ld_imm64) */
             emit(((struct bpf_insn){.code = BPF_LD | BPF_DW | BPF_IMM, .dst_reg = reg, .imm = (int)(uint32_t)v}));
@@ -10582,7 +10782,10 @@ static int process_cmd_1(char *cmd, const char *dir) {
 
 	if (last_cmd_terminal && (!strcmp(op, "drop") || !strcmp(op, "continue") || !strcmp(op, "accept") || !strcmp(op, "tx") ||
 	                          !strcmp(op, "reclassify") || !strcmp(op, "redirect") || !strcmp(op, "redirect-neigh"))) {
-		fprintf(stderr, "Error: %s after a terminal command: it can never run (end the block with end-if, end-match or else first)\n", op);
+		if (term_by_block)
+			fprintf(stderr, "Error: %s can never run: both branches of the block just closed end the packet\n", op);
+		else
+			fprintf(stderr, "Error: %s after a terminal command: it can never run (end the block with end-if, end-match or else first)\n", op);
 		return 1;
 	}
 
@@ -10594,13 +10797,26 @@ static int process_cmd_1(char *cmd, const char *dir) {
         else if (strcmp(op, "redirect")==0){ compile_redirect(a1, a2?a2:dir); return 0; }
         else if (strcmp(op, "redirect-neigh")==0){ compile_redirect_neigh(a1); return 0; }
 	
-	if (strcmp(op, "label") == 0 && t > 1){ compile_label(a1); last_cmd_terminal=0; return 0; }
+	if (strcmp(op, "label") == 0 && t > 1){ compile_label(a1); last_cmd_terminal = term_by_block = 0; return 0; }
         else if ((strcmp(op, "end-match")==0 || strcmp(op, "end-if")==0) && num_blocks == 0) {
 		fprintf(stderr, "Error: %s without an open match or if\n", op);
 		return 1;
 	}
-        else if (strcmp(op, "end-match")==0){ compile_end_match(); last_cmd_terminal=0; return 0; }
-        else if (strcmp(op, "end-if")==0){ compile_end_match(); last_cmd_terminal=0; return 0; }
+        else if (strcmp(op, "end-match")==0 || strcmp(op, "end-if")==0) {
+		char want = op[4] == 'i' ? 'i' : 'm';
+		if (block_kind[num_blocks - 1] && block_kind[num_blocks - 1] != want) {
+			char msg[512];
+			snprintf(msg, sizeof(msg), "%s closes %s block%s; use %s", op,
+			         want == 'i' ? "a match" : "an if", block_where(num_blocks - 1),
+			         want == 'i' ? "end-match" : "end-if");
+			warn_cmd(msg);
+		}
+		int k = num_blocks - 1;
+		int full = block_else[k] && block_then_term[k] && last_cmd_terminal;
+		compile_end_match();
+		last_cmd_terminal = term_by_block = full;
+		return 0;
+	}
 	else if (strcmp(op, "else") == 0) {
                 if (t != 1) {
                         fprintf(stderr, "Usage: else\n");
@@ -10610,6 +10826,12 @@ static int process_cmd_1(char *cmd, const char *dir) {
 			fprintf(stderr, "Error: else without an open match or if\n");
 			return 1;
 		}
+		if (block_else[num_blocks - 1]) {
+			fprintf(stderr, "Error: a second else in the same %s block%s: a block has one else\n",
+			        block_kind[num_blocks - 1] == 'i' ? "if" : "match", block_where(num_blocks - 1));
+			return 1;
+		}
+		block_then_term[num_blocks - 1] = last_cmd_terminal;
 		if (last_cmd_terminal) {
 			/* The true branch ended in a terminal command, so the false
 			 * branch simply follows. Close the block here and open an
@@ -10620,12 +10842,16 @@ static int process_cmd_1(char *cmd, const char *dir) {
 			start_match_block();
 		} else
 	                compile_else();
-		last_cmd_terminal=0;
+		block_else[num_blocks - 1] = 1;
+		last_cmd_terminal = term_by_block = 0;
 		return 0;
         }
 
 	if (last_cmd_terminal) {
-		fprintf(stderr, "Error: %s after a terminal command: it can never run (end the block with end-if, end-match or else first)\n", op);
+		if (term_by_block)
+			fprintf(stderr, "Error: %s can never run: both branches of the block just closed end the packet\n", op);
+		else
+			fprintf(stderr, "Error: %s after a terminal command: it can never run (end the block with end-if, end-match or else first)\n", op);
 		return 1;
 	}
 	last_cmd_terminal = 0;
@@ -10653,6 +10879,33 @@ static int process_cmd_1(char *cmd, const char *dir) {
 	if (strcmp(op, "fill-bytes")==0) {
 		if (t < 4) { fprintf(stderr, "Error: fill-bytes <offset|%%VAR> <len|%%VAR> <byte|%%VAR>\n"); return 1; }
 		compile_fill_bytes(tok[1], tok[2], tok[3]); return 0;
+	}
+	/* get into a variable: an undeclared one is declared at the field's
+	 * size; a declared one smaller than the field is an error (the value
+	 * used to be cut to its low bytes) */
+	if (strcmp(op, "get") == 0 && t > 2 && strcmp(a1, "map")) {
+		const char *var = !strcmp(a1, "bytes") ? (t > 4 ? tok[4] : NULL) : !strcmp(a1, "skb-cb") ? (t > 3 ? tok[3] : NULL) : a2;
+		int fw = get_field_width(a1, tok, t);
+		if (var && fw > 0) {
+			int declared = 0, have = 0;
+			for (int i = 0; i < num_vars; i++)
+				if (!vars[i].free && !strcmp(vars[i].name, var)) { declared = 1; have = vars[i].width ? vars[i].width : vars[i].size; }
+			if (!declared) {
+				if (fw == 6) allocate_mac_var(var);
+				else allocate_var(var, fw);
+			}
+			if (fw >= 2 && is_wire_field(a1))
+				for (int i = 0; i < num_vars; i++)
+					if (!vars[i].free && !strcmp(vars[i].name, var)) snprintf(vars[i].from, sizeof(vars[i].from), "%s", a1);
+			if (!declared) {
+			} else if (have < fw || (fw == 16 && have != 16)) {
+				fprintf(stderr, "Error: get %s: %s is %d byte%s and %s is %d, so the value would be cut "
+				                "(it used to be, silently); declare %s with %d bytes or more (decl %s %d), "
+				                "or leave it undeclared and get declares it\n",
+				        a1, var, have, have == 1 ? "" : "s", a1, fw, var, fw, var, fw);
+				return 1;
+			}
+		}
 	}
 	if (strcmp(op, "get") == 0 && t > 2 &&
 	    (!strcmp(a1, "l4-proto") || !strcmp(a1, "frag-off"))) {
@@ -10718,8 +10971,11 @@ static int process_cmd_1(char *cmd, const char *dir) {
             else if (strcmp(f,"bytes")==0 && t > 3) compile_get_raw_bytes(atoi(tok[2]), atoi(tok[3]), tok[4]);
 	    else if (strcmp(f,"ip-src")==0) compile_get_field(26,4,var);
             else if (strcmp(f,"ip-dst")==0) compile_get_field(30,4,var);
-            else if (strcmp(f,"tcp-src")==0 || strcmp(f,"udp-src")==0) compile_get_field(L4OFF(0),2,var);
-            else if (strcmp(f,"tcp-dst")==0 || strcmp(f,"udp-dst")==0) compile_get_field(L4OFF(2),2,var);
+            /* only from TCP (UDP) over IPv4, else 0; not a later fragment */
+            else if (strcmp(f,"tcp-src")==0) compile_get_field(L4OFFP(0,6),2,var);
+            else if (strcmp(f,"tcp-dst")==0) compile_get_field(L4OFFP(2,6),2,var);
+            else if (strcmp(f,"udp-src")==0) compile_get_field(L4OFFP(0,17),2,var);
+            else if (strcmp(f,"udp-dst")==0) compile_get_field(L4OFFP(2,17),2,var);
 	    else if (strcmp(f,"tcp-seq")==0) compile_get_l4_field(L4F_SEQ, var);
 	    else if (strcmp(f,"tcp-ack")==0) compile_get_l4_field(L4F_ACK, var);
 	    else if (strcmp(f,"tcp-flags")==0) compile_get_l4_field(L4F_FLAGS, var);
@@ -10957,10 +11213,13 @@ static int process_cmd_1(char *cmd, const char *dir) {
             else if (strcmp(f,"ip-dst")==0) { start_match_block(); uint32_t ip,mk; parse_ip_cidr(val,&ip,&mk); compile_match_core(30,4,ip,mk,mv); }
             /* %VAR: the port as get stored it (this used to parse "%VAR" as
              * port 0) */
-            else if ((strcmp(f,"tcp-src")==0 || strcmp(f,"udp-src")==0) && mv) { start_match_block(); compile_match_core(L4OFF(0),2,0,0xFFFFFFFF,mv); }
-            else if ((strcmp(f,"tcp-dst")==0 || strcmp(f,"udp-dst")==0) && mv) { start_match_block(); compile_match_core(L4OFF(2),2,0,0xFFFFFFFF,mv); }
-            else if (strcmp(f,"tcp-src")==0 || strcmp(f,"udp-src")==0) { uint16_t mn,mx; parse_port_range(val,&mn,&mx); compile_match_port_range(L4OFF(0),mn,mx); }
-            else if (strcmp(f,"tcp-dst")==0 || strcmp(f,"udp-dst")==0) { uint16_t mn,mx; parse_port_range(val,&mn,&mx); compile_match_port_range(L4OFF(2),mn,mx); }
+            /* tcp-* only on TCP, udp-* only on UDP (IPv4, not a later
+             * fragment): match tcp-dst 53 used to match UDP DNS too */
+            else if ((!strncmp(f,"tcp-",4) || !strncmp(f,"udp-",4)) && (!strcmp(f+4,"src") || !strcmp(f+4,"dst"))) {
+                int pr = f[0] == 't' ? 6 : 17, o = !strcmp(f+4, "dst") ? 2 : 0;
+                if (mv) { start_match_block(); compile_match_core(L4OFFP(o,pr),2,0,0xFFFFFFFF,mv); }
+                else { uint16_t mn,mx; parse_port_range(val,&mn,&mx); compile_match_port_range(L4OFFP(o,pr),mn,mx); }
+            }
             else if (strcmp(f,"gre-key")==0) compile_match_gre_key((uint32_t)atoi(val), mv);
             else if (strcmp(f,"gre-proto")==0) compile_match_gre_proto((uint32_t)atoi(val), mv);
             else if (strcmp(f,"arp-htype")==0) { start_match_block(); compile_match_core(14,2,htons(atoi(val)),0xFFFFFFFF,mv); }
@@ -10977,7 +11236,7 @@ static int process_cmd_1(char *cmd, const char *dir) {
             else if (strcmp(f,"ip6-proto")==0) { start_match_block(); compile_match_core(20, 1, atoi(val), 0xFF, mv); }
             else if (strcmp(f,"ip6-tclass")==0) { start_match_block(); compile_match_core(14, 4, htonl(atoi(val) << 20), htonl(0x0FF00000), mv); }
             else if (strcmp(f,"ip6-flow")==0) { start_match_block(); compile_match_core(14, 4, htonl(atoi(val)), htonl(0x000FFFFF), mv); }
-            else if (strcmp(f,"icmp-type")==0) { start_match_block(); compile_match_core(L4OFF(0),1,atoi(val),0xFFFFFFFF,mv); }
+            else if (strcmp(f,"icmp-type")==0) { start_match_block(); compile_match_core(L4OFFP(0,1),1,atoi(val),0xFFFFFFFF,mv); }
 	    else if (strcmp(a1,"len")==0) compile_match_skb_field(offsetof(struct __sk_buff, len), strtoul(val, NULL, 0), 0xFFFFFFFF, mv);
 	    else if (strcmp(a1,"queue")==0) compile_match_skb_field(offsetof(struct __sk_buff, queue_mapping), strtoul(val, NULL, 0), 0xFFFFFFFF, mv);
 	    else if (strcmp(a1,"protocol")==0 && mv) compile_match_skb_proto_var(mv);
@@ -11024,7 +11283,7 @@ static int process_cmd_1(char *cmd, const char *dir) {
                 // The TCP flags byte is 13 bytes into the TCP header (any IHL; it
                 // was read at offset 47, wrong for packets with IP options).
                 // We mask the byte with our flags, and expect the result to equal our flags.
-                compile_match_core(L4OFF(13), 1, flags_mask, flags_mask, NULL);
+                compile_match_core(L4OFFP(13,6), 1, flags_mask, flags_mask, NULL);   /* TCP only */
             }
 	    else if (strcmp(f, "val") == 0 && t > 4) {
 		 tok[3] = (char *)canon_cmp_op(tok[3]);
@@ -11291,9 +11550,6 @@ static const char **pp_outfile;
 static int *pp_outline;
 static int pp_outcmds;
 static int list_depth, top_cmd_index, in_cmd;
-static const char *cur_cmd_file;
-static int cur_cmd_line;
-static char cur_cmd_text[256];
 const char *frontend_note;      /* set when a frontend generated the program */
 
 static void report_cmd_location(void) {
@@ -11326,10 +11582,39 @@ int process_cmd_list(char *instr, const char *dir) {
                 for (char *q = cur_cmd_text; *q; q++) if (*q == '\n' || *q == '\r') *q = ' ';
                 in_cmd = 1;
             }
+            {
+                /* a command that names a variable may change it: drop what
+                 * get stored there from the bswap warning (calc bswap itself
+                 * looks at it) */
+                const char *w0 = cmd;
+                while (*w0 == ' ' || *w0 == '\t') w0++;
+                if (strncmp(w0, "calc bswap", 10)) {
+                    char tmp[1024];
+                    snprintf(tmp, sizeof(tmp), "%s", w0);
+                    char *sv, *tk = strtok_r(tmp, " \t\r\n", &sv);
+                    for (tk = tk ? strtok_r(NULL, " \t\r\n", &sv) : NULL; tk; tk = strtok_r(NULL, " \t\r\n", &sv)) {
+                        if (*tk == '%') tk++;
+                        char *br = strchr(tk, '[');
+                        if (br) *br = 0;
+                        for (int i = 0; i < num_vars; i++)
+                            if (vars[i].from[0] && !vars[i].free && !strcmp(vars[i].name, tk)) vars[i].from[0] = 0;
+                    }
+                }
+            }
+            int nb = num_blocks;
+            const char *w = cmd;
+            while (*w == ' ' || *w == '\t') w++;
+            char kind = (!strncmp(w, "if", 2) && (w[2] == ' ' || w[2] == '\t')) ? 'i' : 'm';
             if(process_cmd(cmd, dir)) {
                     list_depth--;
                     return 1;          /* in_cmd stays set: the exit names it */
 	    }
+            for (int k = nb; k < num_blocks; k++) {
+                block_kind[k] = kind;
+                block_else[k] = 0;
+                block_file[k] = cur_cmd_file;
+                block_line[k] = cur_cmd_line;
+            }
             if (top) in_cmd = 0;
             release_scratch();
         }

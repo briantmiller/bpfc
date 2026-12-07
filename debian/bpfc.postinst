@@ -16,4 +16,11 @@ if [ "$1" = configure ] && [ -n "$2" ] && [ -d /run/systemd/system ]; then
     systemctl try-restart 'bpfcd-netns@*.service' >/dev/null 2>&1 || :
 fi
 
+# Upgrade: the restarted bpfcd compiles every program with the new bpfc;
+# bpfcctl check (after regenerating generated programs) lists the ones that
+# failed or warned. A failed one keeps running its previous version.
+if [ "$1" = configure ] && [ -n "$2" ]; then
+    /usr/sbin/bpfcctl check --once || :
+fi
+
 exit 0

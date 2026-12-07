@@ -29,6 +29,11 @@ bpfcctl \- show and inspect programs managed by bpfcd
 .br
 .B bpfcctl
 .RI [ options ]
+.B check
+.RB [ \-\-once ]
+.br
+.B bpfcctl
+.RI [ options ]
 .B show access-lists
 .RI [ name ]
 .RB [ interface
@@ -229,13 +234,33 @@ Access-list log lines (entries with \fBlog\fR or \fBlog-input\fR), from
 .TP
 .B reload
 Send SIGHUP to bpfcd, wait for the rescan to finish and summarize the
-result, listing failed programs.
+result, listing failed programs and programs bpfc compiled with warnings.
 .RS
 .TP
 .B \-\-no\-wait
 Only send the signal. (Before namespace support this was also
 .BR \-n ,
 which now selects the namespace.)
+.RE
+.TP
+.B check
+After an upgrade (the package hooks run it): run the program generators
+that rewrite what an older version of them wrote (\fBbpfc-linkcap-gen\fR,
+\fBbpfc-dataplane-gen\fR, with \fB\-\-upgrade\fR); then, for the default
+namespace and every namespace instance with state, wait (up to 15 s) for
+bpfcd to run this version, reload it and summarize as \fBreload\fR does. A
+program that does not compile with the new bpfc keeps running its previous
+version (\fIon_failure\fR keep), so nothing stops; the summary says which,
+and \fBshow\fR has bpfc's output. When bpfcd still runs an older version
+(not restarted), it says so. Exit status 2 when some program failed, else 0.
+\fBBPFCCTL_GENERATORS\fR, a \fB:\fR-separated list of paths (empty for
+none), replaces the generators.
+.RS
+.TP
+.B \-\-once
+Print nothing for an instance already checked with this version, unless a
+generator rewrote something (the hooks of \fBbpfc\fR and \fBbpfc-programs\fR
+both run it).
 .RE
 .TP
 .B env

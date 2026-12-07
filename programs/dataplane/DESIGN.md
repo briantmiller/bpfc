@@ -568,6 +568,13 @@ name never looks like a command-line option.
 - Renaming an interface gives it new maps. `--remove-maps -i <if> [-m DIR]`
   deletes an interface's pinned maps, including the `dp_<if>_*` names of
   generator version 2; remove its programs first.
+- `--upgrade` regenerates every program an older generator version wrote,
+  in `/etc/bpfc` and each namespace, with the settings in its header (the
+  `# settings:` line holds every effective setting), the same map prefix and
+  the same first priority. The output is what a fresh run with those settings
+  writes. The maps are kept: their layout did not change. Version 4 (bpfc
+  0.2.0) is the first that needs it: version 3 programs use `calc hton`, which
+  bpfc 0.2.0 removed. The package upgrade runs it (`bpfcctl check`).
 
 All scalar maps are bpfc's 8-byte-key / 8-byte-value LRU hash maps. The
 status script decodes them with `bpfc -r`.

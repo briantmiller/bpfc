@@ -157,7 +157,7 @@ The packaging is in `debian/` and also builds with the usual Debian tools in an 
 
 Differences from the RPMs, following Debian conventions:
 
-- `bpfcd.service` isn't enabled on installation (`systemctl enable --now bpfcd`, as on RHEL). Once it's enabled, an upgrade restarts it, along with any running `bpfcd-netns@` instances. Their programs are adopted, not reinstalled.
+- `bpfcd.service` isn't enabled on installation (`systemctl enable --now bpfcd`, as on RHEL). Once it's enabled, an upgrade restarts it, along with any running `bpfcd-netns@` instances. Programs are adopted when bpfc's version is unchanged, and recompiled with the new bpfc when it changed; the upgrade then runs `bpfcctl check`, which lists any program that failed or warned (see [Upgrading](#upgrading)).
 - The `bpfc` group is created in `postinst` with `groupadd --system`. Removing or purging the package leaves the group, as is usual on Debian.
 - Example programs under `/usr/share/doc` stay uncompressed, so they can be copied into `/etc/bpfc` as they are. The Markdown guides are compressed (`README.md.gz`).
 - Purging removes the configuration files the packages installed (`bpfc.conf`, the include files), but not your own program files in `/etc/bpfc/interfaces.d`, nor programs written through the REST API in `/var/lib/bpfc`.
@@ -306,3 +306,14 @@ See [README.md](README.md#bpfcd-keeping-programs-attached) for how bpfcd works, 
 The `bpfc-container` package runs bpfcd as a container's main process. [dist/container/README.md](dist/container/README.md) has an example Containerfile, the `podman run` options it needs, and the `BPFCD_*` environment variables that replace `bpfc.conf`.
 
 To test the build, see [TESTING.md](TESTING.md).
+
+## Upgrading
+
+Every package format runs `bpfcctl check --once` after an upgrade:
+
+1. Programs written by an older `bpfc-linkcap-gen` or `bpfc-dataplane-gen` are regenerated with the settings in their header (`--upgrade`).
+2. Each bpfcd instance (the default namespace and every `bpfcd-netns@`) compiles every program with the new bpfc, and the result is printed as `bpfcctl reload` prints it: programs that `FAILED` and programs with a `WARNING`.
+
+Nothing stops for a program that no longer compiles: with `on_failure = keep` (the default) its previous version keeps running, marked `failed-kept` in `bpfcctl status`. Fix the file and run `bpfcctl reload`; `bpfcctl show <iface> <dir> <prio>` has bpfc's message. Where the package does not restart bpfcd (Alpine, Arch, OpenWrt without procd restarting it), the check says that bpfcd still runs the old version: restart it to compile with the new one.
+
+To see what an upgrade would do before installing it, compile your files with the new `bpfc -T -f <file>` (add `-i <iface> -d <dir>` as bpfcd would).

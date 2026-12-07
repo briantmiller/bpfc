@@ -1,0 +1,6 @@
+#!/bin/sh
+# Upgrade: bpfcctl check regenerates generated programs and, once bpfcd runs
+# the new version (rc-service bpfcd restart; it says so if not), lists the
+# programs that failed or warned with the new bpfc.
+/usr/sbin/bpfcctl check --once || :
+exit 0

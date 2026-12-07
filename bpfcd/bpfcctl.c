@@ -26,6 +26,7 @@
 #include <getopt.h>
 #include <signal.h>
 #include <dirent.h>
+#include <sys/wait.h>
 #include <fcntl.h>
 #include <sched.h>
 #include <stdio.h>
@@ -670,6 +671,11 @@ static int cmd_show(int argc, char **argv, int bytecode, int source) {
         error_log_path(ep, sizeof(ep), state_dir(), s->iface, s->dir, s->prio);
         if (print_file(ep, "bpfc output from the failed attempt") < 0)
             printf("\n(no saved bpfc output at %s)\n", ep);
+    } else if (!strncmp(s->error, "warning: ", 9)) {
+        char ep[PATH_MAX + 64];
+        error_log_path(ep, sizeof(ep), state_dir(), s->iface, s->dir, s->prio);
+        if (print_file(ep, "bpfc output (it compiled, with warnings)") < 0)
+            printf("\n(no saved bpfc output at %s)\n", ep);
     }
 
     int rc = 0;
@@ -757,6 +763,10 @@ static int cmd_reload(int wait) {
         printf("  %s%s%s %s %s %d: %s\n", C_RED, slots[i].status == ST_KEPT ? "FAILED (previous kept)" : "FAILED", C_OFF,
                slots[i].iface, dir_name(slots[i].dir), slots[i].prio, slots[i].error);
     }
+    for (int i = 0; i < n; i++)
+        if (slots[i].status == ST_INSTALLED && !strncmp(slots[i].error, "warning: ", 9))
+            printf("  %sWARNING%s %s %s %d: %s\n", C_YELLOW, C_OFF, slots[i].iface, dir_name(slots[i].dir),
+                   slots[i].prio, slots[i].error + 9);
     free(slots);
     return failed ? 2 : 0;
 }
@@ -855,6 +865,147 @@ static int cmd_status_all(int show_all, int long_fmt, int json) {
     } else if (!sections) {
         printf("No bpfcd state found (default namespace or %s/*).\n", nsdir);
     }
+    return worst;
+}
+
+/* ======================= check (after an upgrade) ======================= */
+
+/*
+ * bpfcctl check: after bpfc is upgraded, have every program compiled by the
+ * new bpfc and say which failed or warned. First the program generators
+ * rewrite what they generated with an older version (--upgrade); then each
+ * bpfcd instance (the default namespace and every -n one with state), once
+ * it runs this version, rescans, and the result is printed as reload prints
+ * it. A program that no longer compiles keeps running the previous version
+ * (on-failure keep) or is removed (remove).
+ *
+ * --once: print nothing when this version was checked before and no
+ * generator rewrote anything (the package hooks of bpfc and bpfc-programs
+ * both run it). Exit 2 when some program failed, else 0.
+ */
+static const char *upgrade_generators[] = {"bpfc-linkcap-gen", "bpfc-dataplane-gen", NULL};
+
+/* Runs every generator found next to bpfcctl or in PATH with --upgrade;
+ * returns how many lines they printed (programs rewritten). */
+static int run_generators(void) {
+    char self[PATH_MAX], dir[PATH_MAX] = "";
+    ssize_t l = readlink("/proc/self/exe", self, sizeof(self) - 1);
+    if (l > 0) { self[l] = 0; char *sl = strrchr(self, '/'); if (sl) { *sl = 0; snprintf(dir, sizeof(dir), "%s", self); } }
+    int lines = 0;
+    /* BPFCCTL_GENERATORS: the generators to run instead, ':'-separated paths
+     * (empty: none), so a test never touches the host's /etc/bpfc */
+    const char *over = getenv("BPFCCTL_GENERATORS");
+    char *olist = over ? strdup(over) : NULL, *osv = NULL;
+    char *onext = olist ? strtok_r(olist, ":", &osv) : NULL;
+    for (int g = 0; over ? onext != NULL : upgrade_generators[g] != NULL; g++) {
+        char path[PATH_MAX * 2] = "";
+        char cand[PATH_MAX * 2];
+        if (over) {
+            snprintf(path, sizeof(path), "%s", onext);
+            onext = strtok_r(NULL, ":", &osv);
+            goto run;
+        }
+        if (dir[0]) { snprintf(cand, sizeof(cand), "%s/%s", dir, upgrade_generators[g]); if (access(cand, X_OK) == 0) snprintf(path, sizeof(path), "%s", cand); }
+        const char *pe = getenv("PATH");
+        if (!path[0] && pe) {
+            char *pc = strdup(pe), *sv = NULL;
+            for (char *d = strtok_r(pc, ":", &sv); d && !path[0]; d = strtok_r(NULL, ":", &sv)) {
+                snprintf(cand, sizeof(cand), "%s/%s", d, upgrade_generators[g]);
+                if (access(cand, X_OK) == 0) snprintf(path, sizeof(path), "%s", cand);
+            }
+            free(pc);
+        }
+        if (!path[0]) continue;
+    run:;
+        int p[2];
+        if (pipe(p) < 0) continue;
+        pid_t pid = fork();
+        if (pid == 0) {
+            dup2(p[1], 1);
+            close(p[0]); close(p[1]);
+            execl(path, path, "--upgrade", (char *)NULL);
+            _exit(127);
+        }
+        close(p[1]);
+        FILE *f = fdopen(p[0], "r");
+        char ln[1024];
+        while (f && fgets(ln, sizeof(ln), f)) { fputs(ln, stdout); lines++; }
+        if (f) fclose(f); else close(p[0]);
+        if (pid > 0) waitpid(pid, NULL, 0);
+    }
+    free(olist);
+    return lines;
+}
+
+static int cmd_reload(int wait);
+
+static int cmd_check(int once) {
+    char nsdir[PATH_MAX];
+    snprintf(nsdir, sizeof(nsdir), "%s/netns", run_root());
+    char names[256][NETNS_NAME_MAX + 1];
+    int nnames = 0;
+    DIR *d = opendir(nsdir);
+    struct dirent *de;
+    while (d && (de = readdir(d)) && nnames < 256) {
+        if (!netns_name_valid(de->d_name)) continue;
+        char st[PATH_MAX + NETNS_NAME_MAX + 32];
+        snprintf(st, sizeof(st), "%s/%s/%s", nsdir, de->d_name, STATE_FILE_NAME);
+        if (access(st, F_OK) == 0) snprintf(names[nnames++], sizeof(names[0]), "%s", de->d_name);
+    }
+    if (d) closedir(d);
+    qsort(names, nnames, sizeof(names[0]), (int (*)(const void *, const void *))strcmp);
+
+    int rewritten = run_generators();
+    int worst = 0, failed_any = 0;
+    for (int i = -1; i < nnames; i++) {
+        const char *ns = i < 0 ? NULL : names[i];
+        if (load_cfg(ns) < 0) continue;
+        char st[PATH_MAX + 32], stamp[PATH_MAX + 32];
+        snprintf(st, sizeof(st), "%s/%s", cfg.state_dir, STATE_FILE_NAME);
+        snprintf(stamp, sizeof(stamp), "%s/checked-version", cfg.state_dir);
+        if (access(st, F_OK) < 0) continue;              /* no bpfcd here */
+        if (once && !rewritten) {
+            char v[64] = "";
+            FILE *sf = fopen(stamp, "r");
+            if (sf) { if (!fgets(v, sizeof(v), sf)) v[0] = 0; fclose(sf); v[strcspn(v, "\n")] = 0; }
+            if (!strcmp(v, BPFC_VERSION)) continue;      /* already checked this version */
+        }
+        const char *who = ns ? ns : "default namespace";
+        /* wait (up to 15 s) for bpfcd to run this version and finish its startup pass */
+        struct daemon_info di;
+        struct slot *slots = NULL;
+        int n = -1, alive = 0, same = 0;
+        for (int t = 0; t < 150; t++) {
+            free(slots); slots = NULL;
+            n = state_read(st, &di, &slots);
+            alive = n >= 0 && daemon_alive(di.pid);
+            same = alive && !strcmp(di.version, BPFC_VERSION) && di.last_reload > 0;
+            if (same || (n >= 0 && !alive)) break;
+            usleep(100000);
+        }
+        free(slots);
+        printf("%sbpfc %s, %s:%s ", C_BOLD, BPFC_VERSION, who, C_OFF);
+        if (n < 0) { printf("cannot read %s\n", st); continue; }
+        if (!alive) { printf("bpfcd is not running; it compiles the programs with this version when it starts\n"); continue; }
+        if (!same) {
+            printf("bpfcd (pid %d) still runs %s: restart it (%s) to compile the programs with %s; "
+                   "until then the programs %s compiled keep running\n",
+                   di.pid, di.version[0] ? di.version : "an older version",
+                   ns ? "systemctl restart bpfcd-netns@<name>" : "systemctl restart bpfcd, or rc-service bpfcd restart",
+                   BPFC_VERSION, di.version[0] ? di.version : "it");
+            continue;
+        }
+        fflush(stdout);
+        int rc = cmd_reload(1);
+        if (rc == 2) failed_any = 1;
+        if (rc > worst) worst = rc;
+        FILE *sf = fopen(stamp, "w");
+        if (sf) { fprintf(sf, "%s\n", BPFC_VERSION); fclose(sf); }
+    }
+    if (failed_any)
+        printf("\nThe programs marked FAILED do not compile with bpfc %s. Where the previous program was kept it keeps\n"
+               "running; fix the file and run bpfcctl reload. bpfcctl show <iface> <dir> <prio> has bpfc's output, and the\n"
+               "release notes list the language changes that can cause it.\n", BPFC_VERSION);
     return worst;
 }
 
@@ -1012,6 +1163,9 @@ static void usage(void) {
            "      -b, --bytecode             also print the kernel's translated bytecode\n"
            "      --source                   also print the bpfc a frontend generated (20.acl, ...)\n"
            "  reload [--no-wait]             make bpfcd rescan and report the result\n"
+           "  check [--once]                 after an upgrade: regenerate generated programs, recompile\n"
+           "                                 every program with this bpfc (each instance) and report\n"
+           "                                 failures and warnings (--once: not again for this version)\n"
            "  show access-lists [NAME] [interface IF] [-l]\n"
            "                                 access lists as IOS shows them, with matches (-l: and bytes)\n"
            "  clear access-list counters [NAME]  zero the matches (of one list, or all)\n"
@@ -1033,14 +1187,14 @@ static void usage(void) {
 int main(int argc, char **argv) {
     int show_all = 0, long_fmt = 0, bytecode = 0, nowait = 0, all_netns = 0, json = 0, follow = 0;
     const char *color = "auto";
-    enum { OPT_NOWAIT = 256, OPT_ALL_NETNS, OPT_SOURCE };
-    int source = 0;
+    enum { OPT_NOWAIT = 256, OPT_ALL_NETNS, OPT_SOURCE, OPT_ONCE };
+    int source = 0, once = 0;
     static const struct option longopts[] = {
         {"config", required_argument, 0, 'c'}, {"state-dir", required_argument, 0, 's'},
         {"netns", required_argument, 0, 'n'}, {"all-netns", no_argument, 0, OPT_ALL_NETNS},
         {"all", no_argument, 0, 'a'}, {"long", no_argument, 0, 'l'}, {"bytecode", no_argument, 0, 'b'},
         {"json", no_argument, 0, 'j'}, {"source", no_argument, 0, OPT_SOURCE},
-        {"no-wait", no_argument, 0, OPT_NOWAIT}, {"color", required_argument, 0, 'C'},
+        {"no-wait", no_argument, 0, OPT_NOWAIT}, {"once", no_argument, 0, OPT_ONCE}, {"color", required_argument, 0, 'C'},
         {"version", no_argument, 0, 'V'}, {"help", no_argument, 0, 'h'}, {0, 0, 0, 0}};
 
     /*
@@ -1075,6 +1229,7 @@ int main(int argc, char **argv) {
         case 'f': follow = 1; break;
         case OPT_NOWAIT: nowait = 1; break;
         case OPT_SOURCE: source = 1; break;
+        case OPT_ONCE: once = 1; break;
         case 'C': color = optarg; break;
         case 'V': printf("bpfcctl %s\n", BPFC_VERSION); return 0;
         case 'h': usage(); return 0;
@@ -1118,6 +1273,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "top")) return cmd_top(rest, args);
     if (!strcmp(cmd, "log")) return cmd_log(follow);
     if (!strcmp(cmd, "reload")) return cmd_reload(!nowait);
+    if (!strcmp(cmd, "check")) return cmd_check(once);
     if (!strcmp(cmd, "help")) { usage(); return 0; }
     fprintf(stderr, "Unknown command '%s'\n", cmd);
     usage();

@@ -1,6 +1,8 @@
 #!/bin/sh
-# Upgrade: programs written by an older bpfc-linkcap-gen are regenerated
-# with the same settings and their neighbor maps deleted (MAC keys changed
-# form), then bpfcd reloads them.
-/usr/sbin/bpfc-linkcap-gen --upgrade || :
+# Upgrade: bpfcctl check regenerates the programs older generators wrote
+# (linkcap, dataplane: same settings), has bpfcd compile every program with
+# the new bpfc and lists those that failed or warned (a failed one keeps
+# running its previous version). --once: the bpfc package's hook may have
+# done it already in this upgrade.
+/usr/sbin/bpfcctl check --once || :
 exit 0

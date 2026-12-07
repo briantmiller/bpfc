@@ -43,7 +43,7 @@ LOCALSTATEDIR ?= /var/lib
 DAEMON_CFLAGS = $(WARN) -Wno-format-truncation -DBPFC_VERSION='"$(VERSION)"'
 
 # Everything that goes into the source tarball used by `make rpm`.
-DIST_FILES = Makefile LICENSE README.md INSTALL.md TESTING.md bpfc.8 bpfc.c test.sh tests doc \
+DIST_FILES = Makefile LICENSE README.md INSTALL.md TESTING.md CHANGELOG.md bpfc.8 bpfc.c test.sh tests doc \
              bpfcd/*.c bpfcd/*.h dist programs frontends/*.c
 
 RPMTOP     = $(CURDIR)/rpmbuild
@@ -106,7 +106,7 @@ install-core: all
 	install -m 0644 doc/flow-tracking.md $(DESTDIR)$(DOCDIR)/flow-tracking.md
 	install -m 0644 doc/firewall.md $(DESTDIR)$(DOCDIR)/firewall.md
 	install -m 0644 doc/language.md $(DESTDIR)$(DOCDIR)/language.md
-	install -m 0644 INSTALL.md TESTING.md $(DESTDIR)$(DOCDIR)/
+	install -m 0644 INSTALL.md TESTING.md CHANGELOG.md $(DESTDIR)$(DOCDIR)/
 	install -d -m 0755 $(DESTDIR)$(DOCDIR)/examples/acl/acl.d
 	install -m 0644 dist/examples/acl/*.acl $(DESTDIR)$(DOCDIR)/examples/acl/
 	install -m 0644 dist/examples/acl/acl.d/*.acl $(DESTDIR)$(DOCDIR)/examples/acl/acl.d/
@@ -248,7 +248,7 @@ endif
 apk: $(TARBALL)
 	rm -rf $(APKTOP) && mkdir -p $(APKTOP)/src $(APKTOP)/packages
 	sed -e 's/@VERSION@/$(VERSION)/g' dist/alpine/APKBUILD.in > $(APKTOP)/src/APKBUILD
-	cp $(TARBALL) dist/alpine/bpfcd.initd dist/alpine/bpfcd.confd dist/alpine/bpfc.pre-install \
+	cp $(TARBALL) dist/alpine/bpfcd.initd dist/alpine/bpfcd.confd dist/alpine/bpfc.pre-install dist/alpine/bpfc.post-upgrade \
 		dist/alpine/bpfc-programs.post-upgrade $(APKTOP)/src/
 	cd $(APKTOP)/src && printf 'sha512sums="\n%s\n"\n' "$$(sha512sum $(TARBALL) bpfcd.initd bpfcd.confd)" >> APKBUILD
 	@if command -v abuild >/dev/null; then \
@@ -277,7 +277,7 @@ ARCH_STATIC ?= 0
 MAKEPKG_OPTS ?=
 arch: $(TARBALL)
 	rm -rf $(ARCHTOP) && mkdir -p $(ARCHTOP)
-	cp $(TARBALL) dist/arch/bpfc-programs.install $(ARCHTOP)/
+	cp $(TARBALL) dist/arch/bpfc.install dist/arch/bpfc-programs.install $(ARCHTOP)/
 	backup=$$(for f in programs/*/include/*.bpfc; do [ -f "$$f" ] && printf "'etc/bpfc/include/%s' " "$${f##*/}"; done); \
 	sed -e 's/@VERSION@/$(VERSION)/g' -e "s|@PROGRAMS_BACKUP@|$${backup% }|" \
 	    -e "s/@SHA256@/'$$(sha256sum $(TARBALL) | cut -d' ' -f1)'/" dist/arch/PKGBUILD.in > $(ARCHTOP)/PKGBUILD

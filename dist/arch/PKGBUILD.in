@@ -40,6 +40,7 @@ package_bpfc() {
 	depends=(glibc)
 	optdepends=('bpfc-programs: dataplane, ECMP, flow and link monitoring programs')
 	backup=(etc/bpfc/bpfc.conf)
+	install=bpfc.install
 	cd "$pkgbase-$pkgver"
 	# The unit files and the sysusers.d file (the bpfc group) are applied by
 	# pacman's systemd hooks; bpfcd.service is not enabled.

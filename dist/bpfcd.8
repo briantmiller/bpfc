@@ -60,6 +60,14 @@ to its log and to \fI/run/bpfc/acl.log\fR (\fBbpfcctl log\fR). See
 By default the program that is running stays attached and its status is
 \fBfailed-kept\fR. \fIon_failure\fR in \fBbpfc.conf\fR(5), or the program's own
 \fBoption on-failure keep|remove\fR, can have it removed instead.
+.PP
+A program bpfc compiles with warnings is installed; its status line carries
+the first warning (\fB-> warning: ...\fR), bpfcd logs it, \fBbpfcctl reload\fR
+lists it and \fBbpfcctl show\fR prints bpfc's output.
+.PP
+When bpfc itself changes version, bpfcd recompiles every program at its next
+start instead of adopting the running ones; \fBbpfcctl check\fR, which the
+package upgrade runs, reports the result.
 .SS XDP
 .I xdp.bpfc
 in an interface's directory is that interface's XDP program, compiled with

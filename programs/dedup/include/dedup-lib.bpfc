@@ -152,7 +152,7 @@ define dedup-core S;
       set val T_$UNIQUE %NOW_$UNIQUE;
       calc rsh T_$UNIQUE 20;
       calc and T_$UNIQUE 0x7fffffff;
-      set val TICK_$UNIQUE %T_$UNIQUE;
+      set val TICK_$UNIQUE %T_$UNIQUE[-4:];
 
       # KEY = src<<32 | id<<16 | proto<<8 | fold8(dst)
       set val KEY_$UNIQUE %DST_$UNIQUE;
@@ -200,9 +200,9 @@ define dedup-core S;
       decl D16_$UNIQUE 2;
       decl NEWLAST_$UNIQUE 1;
       get map DDF_$S %FK_$UNIQUE T_$UNIQUE;
-      set val PK_$UNIQUE %T_$UNIQUE;
+      set val PK_$UNIQUE %T_$UNIQUE[-4:];
       calc rsh T_$UNIQUE 32;
-      set val ADV_$UNIQUE %T_$UNIQUE;
+      set val ADV_$UNIQUE %T_$UNIQUE[-4:];
       calc add PK_$UNIQUE 1;
       get map DDL_$S %FK_$UNIQUE LI_$UNIQUE;
       if LI_$UNIQUE eq 0;
