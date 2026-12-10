@@ -3,7 +3,8 @@
 Frames for test-xdp.sh's resizing checks: an XDP program on the DUT changes
 each frame and redirects it to the sniffer, which compares the bytes.
 
-  xdp-resize.py sniff <iface> <out> <ready>   write the first frame (hex) to <out>
+  xdp-resize.py sniff <iface> <out> <ready>   write the first frame carrying the test
+                                              payload (hex) to <out>
   xdp-resize.py send <iface> <case>           send the case's frame
   xdp-resize.py check <case> <out>            exit 0 if the frame is what the case expects
 """
@@ -96,7 +97,12 @@ def main():
     mode = sys.argv[1]
     if mode == "sniff":
         iface, out, ready = sys.argv[2:5]
-        res = sniff(iface=iface, count=1, timeout=6, lfilter=lambda p: p.haslayer(Ether) and p[Ether].type != 0x86DD,
+        # Only the test's frame: every case's result carries the start of PAY.
+        # Anything else that crosses the link (the kernels' IPv6 router
+        # solicitations and MLD reports, ARP) went through the same program,
+        # which redirects everything: with an encap or a VLAN push it no longer
+        # looked like IPv6, and was taken as the result at random.
+        res = sniff(iface=iface, count=1, timeout=6, lfilter=lambda p: PAY[:32] in bytes(p.original),
                     started_callback=lambda: open(ready, "w").close())
         with open(out, "w") as f:
             # the bytes as received: re-serialising (bytes(pkt)) rebuilds fields of a broken header
