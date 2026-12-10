@@ -111,6 +111,18 @@ any that fail or warn. A program that no longer compiles keeps running its
 - `encap.bpfc` (in `/etc/bpfc/include`): `encap-ip4 OFF ENC` finds the
   innermost IPv4 header behind any stack of common layer 2-4
   encapsulations and records the stack, for any program to use.
+- flowmon: the TOS byte and the ICMP type are no longer part of a flow, so
+  both directions of a connection with different DSCP, and a ping's
+  requests and replies, are one flow (pings are told apart by their
+  identifier). Each direction keeps its last DSCP and ICMP type (new map
+  FM_RMETA). `bpfc-flows` shows PORT/TYPE (`sport/dport`, or `8/0`) in
+  place of SPORT and DPORT/TYPE, and DSCP each way (`EF/0`); `--json`/`--csv`
+  add `rev_tos`, `rev_dscp`, `rev_dscp_name`, `rev_icmp_type` and
+  `icmp_id`. The `dscp=` and `icmp=` filters match either direction.
+- `bpfc-flows --filter interface=NAME` (in or out; `*` and `?` wildcards,
+  or an ifindex) and `--filter address=A.B.C.D[/len]` (source or
+  destination; `/32` without a length; two of them select the flows between
+  two subnets).
 - flowmon-dns (`20.bpfc` next to flowmon): DNS names for flows. From DNS
   responses on port 53 (UDP and TCP, inside encapsulations) to queries the
   host saw, it records each A record's address with the name asked for and

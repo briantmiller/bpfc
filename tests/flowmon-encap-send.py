@@ -21,8 +21,8 @@ def csum(b):
         s = (s & 0xffff) + (s >> 16)
     return ~s & 0xffff
 
-def ip4(src, dst, proto, payload, frag=0):
-    h = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(payload), 1, frag, 64, proto, 0,
+def ip4(src, dst, proto, payload, frag=0, tos=0):
+    h = struct.pack('!BBHHHBBH4s4s', 0x45, tos, 20 + len(payload), 1, frag, 64, proto, 0,
                     socket.inet_aton(src), socket.inet_aton(dst))
     return h[:10] + struct.pack('!H', csum(h)) + h[12:] + payload
 
@@ -31,12 +31,17 @@ def ip6(nh, payload):
     dst = socket.inet_pton(socket.AF_INET6, 'fd00::2')
     return struct.pack('!IHBB', 0x60000000, len(payload), nh, 64) + src + dst + payload
 
-def tcp_seg(src, sport, dst, dport, seq, n):
+def icmp(src, dst, typ, ident, seq=1, tos=0):
+    m = struct.pack('!BBHHH', typ, 0, 0, ident, seq) + b'p' * 16
+    m = m[:2] + struct.pack('!H', csum(m)) + m[4:]
+    return ip4(src, dst, 1, m, tos=tos)
+
+def tcp_seg(src, sport, dst, dport, seq, n, tos=0):
     pay = b'x' * n
     t = struct.pack('!HHIIBBHHH', sport, dport, seq, 1, 5 << 4, 0x18, 65535, 0, 0)
     ph = socket.inet_aton(src) + socket.inet_aton(dst) + struct.pack('!BBH', 0, 6, len(t) + n)
     t = t[:16] + struct.pack('!H', csum(ph + t + pay)) + t[18:]
-    return ip4(src, dst, 6, t + pay)
+    return ip4(src, dst, 6, t + pay, tos=tos)
 
 def udp(sport, dport, payload):
     return struct.pack('!HHHH', sport, dport, 8 + len(payload), 0) + payload

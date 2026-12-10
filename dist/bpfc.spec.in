@@ -179,6 +179,16 @@ fi
 
 %changelog
 * Thu Dec 10 2026 bpfc maintainers <brun064@gmail.com> - @VERSION@-@RELEASE@
+- flowmon: TOS and ICMP type out of the flow key: one flow for both
+  directions whatever their DSCP, and for a ping's requests and replies
+  (keyed by the ICMP identifier); last DSCP and ICMP type per direction
+  (FM_META forward, new FM_RMETA reverse; 18 maps per program)
+- bpfc-flows: PORT/TYPE column (sport/dport, ICMP type each way) replaces
+  SPORT and DPORT/TYPE; DSCP each way; rev_tos, rev_dscp, rev_dscp_name,
+  rev_icmp_type, icmp_id in --json/--csv; dscp= and icmp= filters match
+  either direction; new filters interface= (wildcards * and ?, or an
+  ifindex) and address= (subnet, /32 by default)
+* Thu Dec 10 2026 bpfc maintainers <brun064@gmail.com> - @VERSION@-@RELEASE@
 - flowmon-dns (flowmon's 20.bpfc): IPv4 address -> DNS name from responses
   on port 53 (UDP, TCP, inside encapsulations) to queries seen here
   (-s DNS_MATCH=0: any response): the name asked for and the canonical name.

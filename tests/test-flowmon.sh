@@ -42,7 +42,7 @@ for d in ingress egress; do
 done
 check "flowmon egress uses the egress maps" test -e "$T/bpf/FM_TSEQ_E"
 check "flowmon map sizes follow FM_FLOWS"       eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -s FM_FLOWS=64 -f "$EX/ingress/10.bpfc" 2>&1 | grep -q "FM_LAST'"'"' is pinned with 10000 entries, declared with 64" && "$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -s FM_FLOWS=64 -f "$EX/ingress/10.bpfc" 2>&1 | grep -q "FM_TSEQ_I'"'"' is pinned with 20000 entries, declared with 128"'
-check "flowmon uses 17 maps per hook" eval '[ "$(ls "$T/bpf" | grep -c "^FM_.*_I$")" -eq 12 ] && [ "$(ls "$T/bpf" | grep -c "^FM_[A-Z]*$")" -eq 5 ]'
+check "flowmon uses 18 maps per hook" eval '[ "$(ls "$T/bpf" | grep -c "^FM_.*_I$")" -eq 12 ] && [ "$(ls "$T/bpf" | grep -c "^FM_[A-Z]*$")" -eq 6 ]'
 check "flowmon without decapsulation verifies"  eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -s FM_DECAP=0 -f "$EX/ingress/10.bpfc" >/dev/null 2>&1'
 check "flowmon at the deepest walk verifies"    eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -s ENCAP_DEPTH=12 -f "$EX/ingress/10.bpfc" >/dev/null 2>&1'
 check "flowmon on a PPP device verifies"        eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -s HOOK=ingress -s L3OFF=0 -s IFTYPE=512 -s IFKIND=ppp -f "$EX/ingress/10.bpfc" >/dev/null 2>&1'
@@ -152,6 +152,44 @@ check "flowmon walk deeper than ENCAP_DEPTH: the outer flow" eval 'python3 -c "i
 sys.exit(not any(r[\"src\"]==\"192.0.2.13\" and r[\"dport\"]==4789 and r[\"encap\"]==\"vlan/pppoe\" for r in json.load(open(sys.argv[1]))) or any(r[\"src\"]==\"10.79.0.1\" for r in json.load(open(sys.argv[1]))))" "$T/out.json"'
 check "flowmon ENCAP column and filter"         eval 'flows --filter encap=pppoe --filter src=10.77.0.0/16 > "$T/table" && grep -q " ENCAP " "$T/table" && grep -q "vlan/pppoe/gre/mpls" "$T/table" && ! grep -q " vxlan " "$T/table"'
 check "flowmon encap=none filter"               eval 'flows --json --filter encap=none --filter src=10.77.0.0/16 | grep -q "\"src\": \"10.77.1.1\"" && ! flows --json --filter encap=none --filter src=10.77.0.0/16 | grep -q "10.77.2.1"'
+
+# One flow per ping (requests and replies, keyed by the identifier) and per
+# TCP connection whatever the DSCP each way; PORT/TYPE and DSCP show both
+# directions; interface= and address= filters.
+python3 - "$TOP/tests" <<'PY'
+import sys, importlib.util, io, contextlib, socket
+spec = importlib.util.spec_from_file_location('es', sys.argv[1] + '/flowmon-encap-send.py')
+es = importlib.util.module_from_spec(spec); sys.argv = ['x', 'list']
+with contextlib.redirect_stdout(io.StringIO()): spec.loader.exec_module(es)
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW); s.bind(('lo', 0))
+A, B = '10.90.0.1', '10.90.1.1'
+for seq in (1, 2):
+    s.send(es.eth(0x0800, es.icmp(A, B, 8, 77, seq)))
+    s.send(es.eth(0x0800, es.icmp(B, A, 0, 77, seq, tos=0x20)))
+s.send(es.eth(0x0800, es.icmp(A, B, 8, 78)))
+s.send(es.eth(0x0800, es.tcp_seg(A, 5555, B, 80, 1, 10, tos=0xb8)))
+s.send(es.eth(0x0800, es.tcp_seg(B, 80, A, 5555, 1, 10)))
+s.send(es.eth(0x0800, es.tcp_seg(A, 5555, B, 80, 11, 10, tos=0xb8)))
+PY
+sleep 0.2
+flows --json --filter address=10.90.0.0/16 > "$T/dir.json"
+jq_() { python3 -c "import json,sys
+r=[r for r in json.load(open(sys.argv[1])) if $1]
+sys.exit(not ($2))" "$T/dir.json"; }
+check "flowmon ping request and reply: one flow"  jq_ 'r["protocol"]=="ICMP" and r["icmp_id"]==77' 'len(r)==1 and r[0]["icmp_type"]==8 and r[0]["rev_icmp_type"]==0 and r[0]["packets_in"]==4'
+check "flowmon two pings: two flows"              jq_ 'r["protocol"]=="ICMP"' 'len(r)==2'
+check "flowmon ping without reply: no rev fields" jq_ 'r["protocol"]=="ICMP" and r["icmp_id"]==78' 'len(r)==1 and r[0]["rev_icmp_type"] is None and r[0]["rev_dscp"] is None'
+check "flowmon DSCP each way: one flow"           jq_ 'r["protocol"]=="TCP"' 'len(r)==1 and r[0]["dscp"]==46 and r[0]["rev_dscp"]==0 and r[0]["packets_in"]==3'
+check "flowmon ICMP DSCP each way"                jq_ 'r["icmp_id"]==77' 'r[0]["dscp"]==0 and r[0]["rev_dscp"]==8'
+check "flowmon PORT/TYPE and DSCP columns"        eval 'flows --filter address=10.90.0.0/16 > "$T/dirt" && grep -q " PORT/TYPE " "$T/dirt" && ! grep -q " SPORT " "$T/dirt" && grep -q "5555/80 *EF/0 " "$T/dirt" && grep -q " 8/0 *0/CS1 " "$T/dirt"'
+check "flowmon dscp and icmp filters: either way" eval 'flows --json --filter address=10.90.0.1 --filter dscp=cs1 | grep -q "\"icmp_id\": 77" && flows --json --filter address=10.90.0.1 --filter icmp=0 | grep -q "\"icmp_id\": 77" && ! flows --json --filter address=10.90.0.1 --filter icmp=0 | grep -q "\"icmp_id\": 78"'
+check "flowmon address filter: /32 by default"    eval '[ "$(flows --json --filter address=10.90.1.1 | grep -c "\"flow_key\"")" -eq 3 ] && [ "$(flows --json --filter address=10.90.1 2>&1 | grep -c "\"flow_key\"")" -eq 0 ]'
+check "flowmon two address filters: between subnets" eval '[ "$(flows --json --filter address=10.90.0.0/24 --filter address=10.90.1.0/24 | grep -c "\"flow_key\"")" -eq 3 ] && [ "$(flows --json --filter address=10.90.0.0/24 --filter address=10.77.0.0/16 | grep -c "\"flow_key\"")" -eq 0 ]'
+check "flowmon bad address filter is refused"     eval '! flows --filter address=10.90.0.0/33 >/dev/null 2>&1 && ! flows --filter address=foo >/dev/null 2>&1'
+n90() { flows --json --filter address=10.90.0.0/16 --filter "interface=$1" | grep -c '"flow_key"'; }
+check "flowmon interface filter: exact name"      eval '[ "$(n90 lo)" -eq 3 ] && [ "$(n90 l)" -eq 0 ] && [ "$(n90 LO)" -eq 3 ]'
+check "flowmon interface filter: wildcards"       eval '[ "$(n90 "l*")" -eq 3 ] && [ "$(n90 "l?")" -eq 3 ] && [ "$(n90 "eth0*")" -eq 0 ] && [ "$(n90 "lo?")" -eq 0 ] && [ "$(n90 "[l]o")" -eq 0 ]'
+check "flowmon interface filter: ifindex"         eval '[ "$(n90 1)" -eq 3 ] && [ "$(n90 2)" -eq 0 ]'
 
 # DNS names: flowmon-dns (20.bpfc) on both hooks, then the queries and
 # responses of tests/flowmon-dns-send.py, then flows to the answered addresses.

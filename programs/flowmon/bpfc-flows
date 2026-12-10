@@ -23,9 +23,16 @@ Usage: bpfc-flows [options]
   --limit N               display at most N flows after filtering/sorting
   --filter FIELD=VALUE    repeatable; all must match. Fields:
                             src, dst            address, CIDR (10.0.0.0/8) or substring
+                            address             source or destination in a subnet
+                                                (10.1.0.0/16; no /len: /32). Two address
+                                                filters: the flows between two subnets
+                            interface           ingress or egress interface: a name, where *
+                                                and ? are wildcards (eth0*: eth0, eth0.100),
+                                                or an ifindex
                             proto               name (tcp) or number (6)
-                            dscp                number or name (ef, af41, cs1)
-                            sport, dport, icmp, vlan, ethertype   number (decimal or 0x)
+                            dscp                number or name (ef, af41, cs1), either direction
+                            icmp                ICMP type, either direction
+                            sport, dport, vlan, ethertype   number (decimal or 0x)
                             ingress, egress, mac                  substring
                             encap               substring (gre, pppoe, vxlan), or none
                             name                substring of a source or destination DNS name
@@ -47,7 +54,9 @@ Usage: bpfc-flows [options]
   -h, --help              show this help
 
 Notes: source/destination metadata is fixed by the first observed packet for a
-flow. A flow is the innermost IPv4 header (inside GRE, PPPoE, MPLS, VXLAN, ...);
+flow. PORT/TYPE shows SPORT/DPORT, or for ICMP the type each way (8/0: echo
+request and reply, one flow per ping identifier); DSCP shows the last value
+each way (SRC to DST / DST to SRC), once when they are the same. A flow is the innermost IPv4 header (inside GRE, PPPoE, MPLS, VXLAN, ...);
 ENCAP lists the layers in front of it, outermost first (vlan/pppoe, gre/eth),
 and the same inner flow in different encapsulations is shown once for each.
 The MAC, EtherType and VLAN columns are those of the outer frame.
@@ -134,7 +143,8 @@ FNAMES=(flow_key src dst protocol protocol_number tos dscp dscp_name
   egress_interface egress_ifindex egress_skb_ingress
   ingress_src_mac ingress_dst_mac ingress_ethertype ingress_vlan
   egress_src_mac egress_dst_mac egress_ethertype egress_vlan encap
-  src_name dst_name src_cname dst_cname)
+  src_name dst_name src_cname dst_cname
+  rev_tos rev_dscp rev_dscp_name rev_icmp_type icmp_id)
 NBASE=${#FNAMES[@]}
 FNAMES+=(tcp_retrans_pkts tcp_loss_events tcp_retrans_pct_now tcp_loss_pct_now)
 TCP_DIR_FIELDS=(hook data_bytes retrans_pkts retrans_bytes retrans_pct loss_events loss_bytes
@@ -215,6 +225,23 @@ for f in ${FILTERS[@]+"${FILTERS[@]}"}; do
       else b="sub $b"; fi;;
     proto) if [[ $b =~ ^[0-9]+$ ]]; then b="num $((10#$b))"; else b="sub $b"; fi;;
     ingress|egress|mac|name) ;;
+    address)
+      [[ $b == */* ]] || b+=/32
+      bits=${b#*/}
+      ipv4_num "${b%/*}" && [[ $bits =~ ^[0-9]{1,2}$ ]] && (( 10#$bits <= 32 )) || die "invalid address filter (A.B.C.D[/len]): $f"
+      bits=$((10#$bits)); mask=$(( bits ? (0xffffffff << (32 - bits)) & 0xffffffff : 0 ))
+      b="$(( REPLY & mask )) $mask";;
+    interface)
+      [[ -n $b ]] || die "invalid interface filter: $f"
+      if [[ $b =~ ^[0-9]+$ ]]; then b="idx $((10#$b))"
+      else
+        # only * and ? are wildcards: backslash-quote everything else, for an
+        # unquoted pattern in [[ == ]]
+        x=; for (( i = 0; i < ${#b}; i++ )); do
+          c=${b:i:1}; case $c in '*'|'?') x+=$c;; *) printf -v c '%q' "$c"; x+=$c;; esac
+        done
+        b="pat $x"
+      fi;;
     encap) [[ $b != - ]] || b=none;;
     dscp|sport|dport|icmp|vlan|ethertype)
       if [[ $a == dscp && -n ${DSCP_NUM[$b]:-} ]]; then b=${DSCP_NUM[$b]}
@@ -253,10 +280,17 @@ row_matches() {
       mac) [[ "$ismac $idmac $esmac $edmac" == *"$b"* ]] || return 1;;
       name) [[ "${sname,,} ${dname_,,} ${scname,,} ${dcname,,}" == *"$b"* ]] || return 1;;
       encap) if [[ $b == none ]]; then [[ -z $encs ]] || return 1; else [[ $encs == *"$b"* ]] || return 1; fi;;
-      dscp) (( dscp == b )) || return 1;;
+      dscp) (( dscp == b || (rseen && rdscp == b) )) || return 1;;
+      address)
+        read -r t1 t2 <<<"$b"
+        (( (src_num & t2) == t1 || (dst_num & t2) == t1 )) || return 1;;
+      interface)
+        read -r t1 t2 <<<"$b"
+        if [[ $t1 == idx ]]; then (( iif == t2 || eif == t2 )) || return 1
+        else [[ ${iifn,,} == $t2 || ${eifn,,} == $t2 ]] || return 1; fi;;
       sport) (( sport == b )) || return 1;;
       dport) (( dport == b )) || return 1;;
-      icmp) (( ictype == b )) || return 1;;
+      icmp) (( pnum == 1 && (ictype == b || (rseen && rictype == b)) )) || return 1;;
       vlan) (( vlan == b )) || return 1;;
       ethertype) (( (ietype ? ietype : eetype) == b )) || return 1;;
       min-bps-in) (( bps_in >= b )) || return 1;;
@@ -272,10 +306,10 @@ row_matches() {
 }
 
 # ---------------------------------------------------------------- data
-# The maps, in the column order build_rows uses (F[0] .. F[24]).
+# The maps, in the column order build_rows uses (F[0] .. F[25]).
 MAPS=(FM_FIRST FM_LAST FM_ADDR FM_META)
 for h in I E; do for m in BYTES PKTS LOC SMAC DMAC TDATA RTXP RTXB LOSSP LOSSB; do MAPS+=("FM_${m}_$h"); done; done
-MAPS+=(FM_ENC)
+MAPS+=(FM_ENC FM_RMETA)
 
 # FM_ENC: one 5-bit code per layer, the outermost highest (encap.bpfc).
 ENC_NAMES=(- vlan pppoe ppp mpls pw gre vxlan geneve ipip sit ip6tnl l2tp gtpu udp eth erspan)
@@ -436,6 +470,7 @@ NA_TAIL=(); for (( i = NBASE; i < ${#FNAMES[@]}; i++ )); do NA_TAIL+=("$NA"); do
 build_rows() {
   local k rk r last age now=$NOW_NS elapsed us i v n x iin ein
   local src dst src_num dst_num pnum proto tos dscp dname ictype sport dport first
+  local rseen rtos rdscp rdname rictype icid
   local bi bo bt pi po pt bps_in bps_out bps_total pps_in pps_out sample
   local iif iifn iinn eif eifn einn ismac idmac ietype ivlan esmac edmac eetype evlan vlan
   local rtx_all loss_all rtx100 loss100 fb rb fhook rhook encs sname dname_ scname dcname
@@ -451,6 +486,9 @@ build_rows() {
     (( age = now - last, age < 0 && (age = 0),
        v = F[3], pnum = v & 255, tos = (v >> 8) & 255, ictype = (v >> 16) & 255,
        sport = (v >> 24) & 0xffff, dport = (v >> 40) & 0xffff,
+       icid = pnum == 1 ? sport : 0, pnum == 1 && (sport = 0),
+       v = F[25], rseen = (v >> 32) & 1, rtos = (v >> 8) & 255, rictype = (v >> 16) & 255,
+       rdscp = rtos >> 2,
        bi = F[4], bo = F[14], pi = F[5], po = F[15], 1 ))
     cv=("$bi" "$bo" "$pi" "$po" "${ZEROS20[@]}")
     if (( pnum == 6 )); then
@@ -490,7 +528,7 @@ build_rows() {
     printf -v src '%d.%d.%d.%d' $(( src_num >> 24 )) $(( (src_num >> 16) & 255 )) $(( (src_num >> 8) & 255 )) $(( src_num & 255 ))
     printf -v dst '%d.%d.%d.%d' $(( dst_num >> 24 )) $(( (dst_num >> 16) & 255 )) $(( (dst_num >> 8) & 255 )) $(( dst_num & 255 ))
     case $pnum in 1) proto=ICMP;; 6) proto=TCP;; 17) proto=UDP;; *) proto=$pnum;; esac
-    dname=${DSCP_NAME[$dscp]:-$dscp}
+    dname=${DSCP_NAME[$dscp]:-$dscp}; rdname=${DSCP_NAME[$rdscp]:-$rdscp}
     iifn=${IFNAME[$iif]:-if$iif}; iinn=${IFNAME[$iin]:-if$iin}
     eifn=${IFNAME[$eif]:-if$eif}; einn=${IFNAME[$ein]:-if$ein}
     if (( elapsed )); then
@@ -572,6 +610,9 @@ build_rows() {
         for x in sname dname_ scname dcname; do
           if [[ -n ${!x} ]]; then RV+=("$QS${!x}$QS"); else RV+=("$NA"); fi
         done
+        if (( rseen )); then RV+=("$rtos" "$rdscp" "$QS$rdname$QS"); else RV+=("$NA" "$NA" "$NA"); fi
+        if (( rseen && pnum == 1 )); then RV+=("$rictype"); else RV+=("$NA"); fi
+        if (( pnum == 1 )); then RV+=("$icid"); else RV+=("$NA"); fi
         if (( pnum == 6 )); then RV+=("${T[@]}"); else RV+=("${NA_TAIL[@]}"); fi
         if [[ $FORMAT == json ]]; then printf -v r "$JFMT" "${RV[@]}"
         else IFS=,; r="${RV[*]}"; IFS=$' \t\n'; fi;;
@@ -599,11 +640,11 @@ table_row() {
     c=("$src" "$dst" "$proto")
   fi
   case $proto in
-    TCP|UDP) c+=("$sport" "$dport");;
-    ICMP) c+=(- "$ictype");;
-    *) c+=(- -);;
+    TCP|UDP) c+=("$sport/$dport");;
+    ICMP) if (( rseen )); then c+=("$ictype/$rictype"); else c+=("$ictype"); fi;;
+    *) c+=(-);;
   esac
-  c+=("$dname")
+  if (( rseen && rdscp != dscp )); then c+=("$dname/$rdname"); else c+=("$dname"); fi
   (( ietype )) && iv=$ivlan || iv=-
   (( eetype )) && ev=$evlan || ev=-
   [[ $iv == "$ev" ]] && c+=("$iv") || c+=("$iv/$ev")
@@ -657,7 +698,7 @@ out_csv() {
   for i in ${ORDER[@]+"${ORDER[@]}"}; do printf '%s\n' "${ROWS[i]}"; done
 }
 # Table columns; track_widths (made here) keeps TW, the widest cell of each.
-TABLE_HDR=(SRC DST P SPORT DPORT/TYPE DSCP VLAN ENCAP INGRESS EGRESS AGE)
+TABLE_HDR=(SRC DST P PORT/TYPE DSCP VLAN ENCAP INGRESS EGRESS AGE)
 (( SHOW_L2 )) && TABLE_HDR+=(IN-L2 OUT-L2)
 TABLE_HDR+=(IN-BPS OUT-BPS RTX% LOSS%)
 (( SHOW_TCP )) && TABLE_HDR+=(RTX:F/R RTX%:F/R LOSS:F/R LOSS%:F/R)
