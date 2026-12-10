@@ -10,7 +10,7 @@ BPFC_BIN=${BPFC_BIN:-bpfc}
 STATE_FILE=${STATE_FILE:-${BPFC_STATE_DIR:-/run/bpfc}/bpfc-flows.prev}
 MAP_DIR=${BPFC_MAP_DIR:-}; NETNS=
 ORIG_ARGS=("$@")
-WATCH=0; FORMAT=table; SORT=bps-total; REVERSE=0; LIMIT=0; ACTIVE=60; SHOW_L2=0; SHOW_TCP=0
+WATCH=0; FORMAT=table; SORT=bps-total; REVERSE=0; LIMIT=0; ACTIVE=60; SHOW_L2=0; SHOW_TCP=0; SHOW_DNS=0
 FILTERS=()
 usage() { cat <<'USAGE'
 Usage: bpfc-flows [options]
@@ -28,11 +28,16 @@ Usage: bpfc-flows [options]
                             sport, dport, icmp, vlan, ethertype   number (decimal or 0x)
                             ingress, egress, mac                  substring
                             encap               substring (gre, pppoe, vxlan), or none
+                            name                substring of a source or destination DNS name
                             min-bps-in, min-bps-out, min-bps-total  bits/s, K/M/G suffix
                             min-retrans, min-loss             all-time retransmissions / loss events
                             min-retrans-pct, min-loss-pct     current sample, percent (0.5)
   -l2, --l2               include ingress/egress MAC and EtherType columns in table output
   -t, --tcp               include all-time TCP retransmission and loss columns in table output
+  --dns                   show DNS names (flowmon-dns, 20.bpfc) instead of addresses in SRC and
+                          DST: the name asked for; the address where there is none
+  --dns-details           as --dns, followed by the canonical name (end of the CNAME chain)
+                          in parentheses where it differs
   --json | --csv          emit machine-readable output (default: table; all fields included)
   --bpfc PATH             path to bpfc binary (default: BPFC_BIN or bpfc)
   --state PATH            prior-snapshot state path (default: /run/bpfc/bpfc-flows.prev,
@@ -45,7 +50,10 @@ Notes: source/destination metadata is fixed by the first observed packet for a
 flow. A flow is the innermost IPv4 header (inside GRE, PPPoE, MPLS, VXLAN, ...);
 ENCAP lists the layers in front of it, outermost first (vlan/pppoe, gre/eth),
 and the same inner flow in different encapsulations is shown once for each.
-The MAC, EtherType and VLAN columns are those of the outer frame. In/out mean TC ingress/egress observations on this host, not necessarily
+The MAC, EtherType and VLAN columns are those of the outer frame.
+--json and --csv always carry src_name, dst_name (the name asked for) and
+src_cname, dst_cname (canonical name) when flowmon-dns runs; null or empty
+where an address has none. The most recent DNS answer for an address wins. In/out mean TC ingress/egress observations on this host, not necessarily
 wire-unique packets on stacked bridge/bond devices; packets are GRO/GSO packets
 as the hook sees them. Rates are since the previous sample (the previous run,
 or the previous refresh with -w).
@@ -71,6 +79,8 @@ while (($#)); do
     --filter) FILTERS+=("${2:?missing filter}"); shift 2;;
     -l2|--l2) SHOW_L2=1; shift;;
     -t|--tcp) SHOW_TCP=1; shift;;
+    --dns) (( SHOW_DNS )) || SHOW_DNS=1; shift;;
+    --dns-details) SHOW_DNS=2; shift;;
     --json) FORMAT=json; shift;;
     --csv) FORMAT=csv; shift;;
     --bpfc) BPFC_BIN=${2:?missing path}; shift 2;;
@@ -123,7 +133,8 @@ FNAMES=(flow_key src dst protocol protocol_number tos dscp dscp_name
   ingress_interface ingress_ifindex ingress_skb_ingress
   egress_interface egress_ifindex egress_skb_ingress
   ingress_src_mac ingress_dst_mac ingress_ethertype ingress_vlan
-  egress_src_mac egress_dst_mac egress_ethertype egress_vlan encap)
+  egress_src_mac egress_dst_mac egress_ethertype egress_vlan encap
+  src_name dst_name src_cname dst_cname)
 NBASE=${#FNAMES[@]}
 FNAMES+=(tcp_retrans_pkts tcp_loss_events tcp_retrans_pct_now tcp_loss_pct_now)
 TCP_DIR_FIELDS=(hook data_bytes retrans_pkts retrans_bytes retrans_pct loss_events loss_bytes
@@ -203,7 +214,7 @@ for f in ${FILTERS[@]+"${FILTERS[@]}"}; do
       elif ipv4_num "$b"; then b="addr $REPLY"
       else b="sub $b"; fi;;
     proto) if [[ $b =~ ^[0-9]+$ ]]; then b="num $((10#$b))"; else b="sub $b"; fi;;
-    ingress|egress|mac) ;;
+    ingress|egress|mac|name) ;;
     encap) [[ $b != - ]] || b=none;;
     dscp|sport|dport|icmp|vlan|ethertype)
       if [[ $a == dscp && -n ${DSCP_NUM[$b]:-} ]]; then b=${DSCP_NUM[$b]}
@@ -240,6 +251,7 @@ row_matches() {
       ingress) [[ ${iifn,,} == *"$b"* ]] || return 1;;
       egress) [[ ${eifn,,} == *"$b"* ]] || return 1;;
       mac) [[ "$ismac $idmac $esmac $edmac" == *"$b"* ]] || return 1;;
+      name) [[ "${sname,,} ${dname_,,} ${scname,,} ${dcname,,}" == *"$b"* ]] || return 1;;
       encap) if [[ $b == none ]]; then [[ -z $encs ]] || return 1; else [[ $encs == *"$b"* ]] || return 1; fi;;
       dscp) (( dscp == b )) || return 1;;
       sport) (( sport == b )) || return 1;;
@@ -314,6 +326,61 @@ load_maps() {
   # "# key FM_FIRST ...", then "0x<key> <value|-> ..."
   for l in "${L[@]}"; do [[ $l == 0x* ]] && ROW[${l%% *}]=${l#* }; done
 }
+# ---------------------------------------------------------------- DNS names
+# flowmon-dns (20.bpfc): FM_DNS_IP maps an address to the sequence number + 1
+# of its response; the response's names are in FM_DNS_NAME entry
+# (sequence % FM_DNS_SEQ[1]), bytes 0-127 the name asked for and 128-255 the
+# canonical name, in DNS wire format. An entry is valid while fewer than
+# FM_DNS_SEQ[1] responses came after it (a margin of 64 for writers).
+declare -A DNS_Q=() DNS_C=()
+dns_wire() {                    # dns_wire HEX: the dotted name, in REPLY
+  local h=$1 n=${#1} i=0 l j e lab name=
+  while (( i + 2 <= n )); do
+    l=$(( 16#${h:i:2} )); i=$(( i + 2 ))
+    (( l > 0 && l < 64 )) || break
+    e=
+    for (( j = 0; j < l && i + 2 <= n; j++, i += 2 )); do e+="\\x${h:i:2}"; done
+    printf -v lab '%b' "$e"
+    lab=${lab//[!A-Za-z0-9_*-]/?}
+    name+=${name:+.}$lab
+  done
+  REPLY=$name
+}
+load_dns() {
+  DNS_Q=(); DNS_C=()
+  [[ -e $MAP_DIR/FM_DNS_IP && -e $MAP_DIR/FM_DNS_NAME ]] || {
+    (( SHOW_DNS )) && echo "bpfc-flows: no DNS names: flowmon-dns (20.bpfc) is not loaded" >&2
+    return 0; }
+  local l cur=0 ring=0 v seq slot hx
+  local -a L
+  local -A SLOT_OF=() WANT=() QN=() CN=()
+  while read -r l; do
+    [[ $l =~ Key:\ 0x0*([0-9a-f]+)\ -\>\ Value:\ (0x[0-9a-f]+) ]] || continue
+    [[ ${BASH_REMATCH[1]} == 1 ]] && ring=$(( BASH_REMATCH[2] )) || cur=$(( BASH_REMATCH[2] ))
+  done < <("$BPFC_BIN" -m "$MAP_DIR" -r FM_DNS_SEQ 2>/dev/null)
+  (( ring > 0 )) || return 0
+  mapfile -t L < <("$BPFC_BIN" -m "$MAP_DIR" -R FM_DNS_IP 2>/dev/null)
+  for l in "${L[@]}"; do
+    [[ $l == 0x* ]] || continue
+    v=${l#* }; [[ $v == 0x* ]] || continue
+    (( seq = v - 1, seq >= 0 && cur - seq <= ring - 64 )) || continue
+    (( slot = seq % ring, 1 ))
+    SLOT_OF[$(( ${l%% *} & 0xffffffff ))]=$slot; WANT[$slot]=1
+  done
+  (( ${#WANT[@]} )) || return 0
+  while read -r slot hx; do
+    [[ $hx != - ]] || continue
+    dns_wire "${hx:0:256}"; QN[$slot]=$REPLY
+    dns_wire "${hx:256:256}"; CN[$slot]=$REPLY
+  done < <(printf '%s\n' "${!WANT[@]}" | "$BPFC_BIN" -m "$MAP_DIR" -B FM_DNS_NAME@0:256 2>/dev/null)
+  for v in "${!SLOT_OF[@]}"; do
+    slot=${SLOT_OF[$v]}
+    [[ -n ${QN[$slot]} ]] || continue
+    DNS_Q[$v]=${QN[$slot]}
+    [[ ${CN[$slot]} == "${QN[$slot]}" ]] || DNS_C[$v]=${CN[$slot]}
+  done
+}
+
 mono_ns() {
   local line up
   if [[ -r /proc/timer_list ]]; then
@@ -371,7 +438,7 @@ build_rows() {
   local src dst src_num dst_num pnum proto tos dscp dname ictype sport dport first
   local bi bo bt pi po pt bps_in bps_out bps_total pps_in pps_out sample
   local iif iifn iinn eif eifn einn ismac idmac ietype ivlan esmac edmac eetype evlan vlan
-  local rtx_all loss_all rtx100 loss100 fb rb fhook rhook encs
+  local rtx_all loss_all rtx100 loss100 fb rb fhook rhook encs sname dname_ scname dcname
   local fD fRp fRb fLp fLb rD rRp rRb rLp rLb fR fL rR rL fRn fLn rRn rLn fden rden
   local -a cv pv dv RV T P F G
   NROWS=0; STATE_LINES=(); ROWS=(); SK=()
@@ -419,6 +486,7 @@ build_rows() {
        bps_out = dv[1] < 1000000000000 ? dv[1] * 8000000 / us : dv[1] / us * 8000000,
        bps_total = bps_in + bps_out, 1 ))
     encap_str "${F[24]}"; encs=$REPLY
+    sname=${DNS_Q[$src_num]}; dname_=${DNS_Q[$dst_num]}; scname=${DNS_C[$src_num]}; dcname=${DNS_C[$dst_num]}
     printf -v src '%d.%d.%d.%d' $(( src_num >> 24 )) $(( (src_num >> 16) & 255 )) $(( (src_num >> 8) & 255 )) $(( src_num & 255 ))
     printf -v dst '%d.%d.%d.%d' $(( dst_num >> 24 )) $(( (dst_num >> 16) & 255 )) $(( (dst_num >> 8) & 255 )) $(( dst_num & 255 ))
     case $pnum in 1) proto=ICMP;; 6) proto=TCP;; 17) proto=UDP;; *) proto=$pnum;; esac
@@ -501,6 +569,9 @@ build_rows() {
             "$bi" "$bo" "$bt" "$pi" "$po" "$pt" "$bps_in" "$bps_out" "$bps_total" "$pps_in" "$pps_out" "$sample"
             "$iifn" "$iif" "$iinn" "$eifn" "$eif" "$einn"
             "$ismac" "$idmac" "$ietype" "$ivlan" "$esmac" "$edmac" "$eetype" "$evlan" "$QS$encs$QS")
+        for x in sname dname_ scname dcname; do
+          if [[ -n ${!x} ]]; then RV+=("$QS${!x}$QS"); else RV+=("$NA"); fi
+        done
         if (( pnum == 6 )); then RV+=("${T[@]}"); else RV+=("${NA_TAIL[@]}"); fi
         if [[ $FORMAT == json ]]; then printf -v r "$JFMT" "${RV[@]}"
         else IFS=,; r="${RV[*]}"; IFS=$' \t\n'; fi;;
@@ -517,7 +588,16 @@ build_rows() {
 table_row() {
   local -a c
   local x y iv ev
-  c=("$src" "$dst" "$proto")
+  if (( SHOW_DNS )); then
+    x=${sname:-$src}; y=${dname_:-$dst}
+    if (( SHOW_DNS == 2 )); then
+      [[ -z $scname ]] || x+=" ($scname)"
+      [[ -z $dcname ]] || y+=" ($dcname)"
+    fi
+    c=("$x" "$y" "$proto")
+  else
+    c=("$src" "$dst" "$proto")
+  fi
   case $proto in
     TCP|UDP) c+=("$sport" "$dport");;
     ICMP) c+=(- "$ictype");;
@@ -607,7 +687,7 @@ out_table() {
 
 dump_once() {
   local t=0 k line
-  load_maps; load_ifnames; mono_ns
+  load_maps; load_dns; load_ifnames; mono_ns
   (( PREV_LOADED )) || { load_state; PREV_LOADED=1; }
   for k in "${!PREV[@]}"; do t=${PREV[$k]%% *}; break; done
   SAMPLE=

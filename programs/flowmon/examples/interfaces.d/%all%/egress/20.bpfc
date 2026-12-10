@@ -1,0 +1,2 @@
+# flowmon DNS names on egress: the same program as ingress.
+include ../ingress/20.bpfc;

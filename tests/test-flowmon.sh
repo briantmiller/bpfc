@@ -153,4 +153,43 @@ sys.exit(not any(r[\"src\"]==\"192.0.2.13\" and r[\"dport\"]==4789 and r[\"encap
 check "flowmon ENCAP column and filter"         eval 'flows --filter encap=pppoe --filter src=10.77.0.0/16 > "$T/table" && grep -q " ENCAP " "$T/table" && grep -q "vlan/pppoe/gre/mpls" "$T/table" && ! grep -q " vxlan " "$T/table"'
 check "flowmon encap=none filter"               eval 'flows --json --filter encap=none --filter src=10.77.0.0/16 | grep -q "\"src\": \"10.77.1.1\"" && ! flows --json --filter encap=none --filter src=10.77.0.0/16 | grep -q "10.77.2.1"'
 
+# DNS names: flowmon-dns (20.bpfc) on both hooks, then the queries and
+# responses of tests/flowmon-dns-send.py, then flows to the answered addresses.
+DNSSEND="python3 $TOP/tests/flowmon-dns-send.py"
+check "flowmon names: no DNS maps, --dns warns"  eval 'flows --dns 2>&1 >/dev/null | grep -q "flowmon-dns (20.bpfc) is not loaded"'
+check "flowmon names: JSON names null without DNS" eval 'flows --json | grep -q "\"dst_name\": null"'
+for d in ingress egress; do
+	check "flowmon-dns $d program loads on lo" eval '"$BPFC" -m "$T/bpf" -L "$INC" -i lo -d $d -p 20 -f "$EX/$d/20.bpfc" >"$T/dns-$d.log" 2>&1'
+done
+check "flowmon-dns without query matching verifies" eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -s DNS_MATCH=0 -f "$EX/ingress/20.bpfc" >/dev/null 2>&1'
+check "flowmon-dns at the deepest walk verifies"    eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -s ENCAP_DEPTH=12 -f "$EX/ingress/20.bpfc" >/dev/null 2>&1'
+$DNSSEND dns; $DNSSEND flows
+sleep 0.2
+flows --json > "$T/dns.json"
+name() {        # name <dst> <field>: that field of the flow from 10.80.0.1 to dst
+	python3 -c 'import json, sys
+for r in json.load(open(sys.argv[1])):
+    if r["src"] == "10.80.0.1" and r["dst"] == sys.argv[2] and r["dport"] == 443: print(r[sys.argv[3]])' "$T/dns.json" "$1" "$2"
+}
+isname() { local v; v=$(name "$1" "$2"); [ "$v" = "$3" ] || { echo "  $2 of $1 is '$v', expected '$3'"; return 1; }; }
+check "flowmon-dns A record"                    isname 10.81.0.1 dst_name www.example.com
+check "flowmon-dns no canonical name: null"      isname 10.81.0.1 dst_cname None
+check "flowmon-dns CNAME: name asked for"        eval 'isname 10.81.0.2 dst_name www.cdn-test.org && isname 10.81.0.3 dst_name www.cdn-test.org'
+check "flowmon-dns CNAME: canonical name"        eval 'isname 10.81.0.2 dst_cname e1.cdnnet.net && isname 10.81.0.3 dst_cname e1.cdnnet.net'
+check "flowmon-dns compressed CNAME target"      eval 'isname 10.81.0.6 dst_name img.cdn-test.org && isname 10.81.0.6 dst_cname e2.cdn-test.org'
+check "flowmon-dns over TCP"                     isname 10.81.0.4 dst_name tcp.example.net
+check "flowmon-dns inside GRE"                   isname 10.81.0.5 dst_name gre.example.com
+check "flowmon-dns response without query ignored" isname 10.81.0.9 dst_name None
+check "flowmon-dns long name cut at 128 bytes"   eval 'v=$(name 10.81.0.7 dst_name); case $v in l00x*) [ ${#v} -le 128 ];; *) false;; esac'
+check "flowmon-dns source names (the server side)" eval 'python3 -c "import json,sys
+sys.exit(not any(r[\"src\"]==\"10.80.0.1\" and r[\"src_name\"] is None for r in json.load(open(sys.argv[1]))))" "$T/dns.json"'
+check "flowmon-dns --dns shows names"           eval 'flows --dns --filter src=10.80.0.1 > "$T/dnst" && grep -q "www.example.com" "$T/dnst" && grep -q "10.81.0.9" "$T/dnst" && ! grep -q "e1.cdnnet.net" "$T/dnst"'
+check "flowmon-dns --dns-details adds the CNAME" eval 'flows --dns-details --filter src=10.80.0.1 | grep -q "www.cdn-test.org (e1.cdnnet.net)"'
+check "flowmon-dns without --dns: addresses"    eval '! flows --filter src=10.80.0.1 | grep -q "www.example.com"'
+check "flowmon-dns name filter"                  eval 'flows --json --filter name=cdnnet | grep -q "10.81.0.3" && ! flows --json --filter name=cdnnet | grep -q "10.81.0.1\""'
+check "flowmon-dns CSV carries the names"        eval 'flows --csv --filter dst=10.81.0.2 | grep -q ",www.cdn-test.org,e1.cdnnet.net\|www.cdn-test.org,,e1.cdnnet.net"'
+check "flowmon-dns counters"                     eval 'flowstat() { "$BPFC" -m "$T/bpf" -r FM_DNS_STAT | sed -n "s/.*\[000$1\].*Value: //p"; }; [ $(( $(flowstat 3) )) -eq 7 ] && [ $(( $(flowstat 2) )) -ge 1 ]'
+$DNSSEND late; sleep 0.1
+check "flowmon-dns most recent answer wins"      eval 'flows --json > "$T/dns.json"; isname 10.81.0.1 dst_name new.example.com'
+
 tests_exit

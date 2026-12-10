@@ -133,6 +133,7 @@ sudo bpfc -m /sys/fs/bpf -w <map> <key> <value>
 | `-K '<fields>'` | With `-r` / `-R`: decode the keys as a `pack` of these fields (`-K 'vlan-id ip-src'` prints `101 100.64.1.20 ...`). Values are then printed in decimal. |
 | `-V '<fields>'` | With `-r`: decode the values the same way. |
 | `-R <map>[,<map>...]` | Print pinned maps joined on their keys: `# key <map>...`, then per key the key and each map's value (`-` where it has none). For scripts. |
+| `-B <map>[@<offset>:<length>]` | Print entries of a shared buffer map (`save-packet-keyed`): one `<key> <hex>` line per key read from standard input (a key is reduced modulo the map's entries, as `save-packet-keyed` does). `@offset:length` prints only those bytes. For scripts. |
 | `-w <map> <key> <value>` | Write a 64-bit value into a pinned map (e.g. runtime settings). The key or value may be a `pack ...`/`hash ...` text as for `-H`; for a prefix map the key is a prefix (`10.0.0.0/8`). |
 | `-x <map> <key>` | Delete an entry (key as for `-w`). |
 | `-H '<hash ...\|pack ...>'` | Print the key a program's `hash` or `pack` gives for these values: `bpfc -H 'hash 64 ip-src=10.0.0.1 ip-dst=10.0.0.2 ip-proto=6 src-port=1000 dst-port=80'`. See [doc/flow-tracking.md](doc/flow-tracking.md). |
@@ -518,7 +519,11 @@ bpfc-flows -w 2 --limit 20                   # refresh every 2 s
 bpfc-flows -t --filter proto=tcp --sort retrans-pct    # TCP retransmission and loss columns
 bpfc-flows --filter src=10.1.0.0/16 --filter dscp=ef --json
 bpfc-flows --filter encap=pppoe --sort encap  # flows inside PPPoE sessions
+bpfc-flows --dns                             # DNS names instead of addresses
+bpfc-flows --dns-details --filter name=example.com
 ```
+
+**DNS names (flowmon-dns).** `20.bpfc` in the same folder reads DNS on port 53 (UDP and TCP, inside any encapsulation flowmon knows) and records, for each A record's address, the name that was asked for and the canonical name at the end of the CNAME chain. A response counts only when the host saw its query (same ID, client address and port, server) within 5 s; `-s DNS_MATCH=0` drops that check for a tap that sees one direction. The most recent answer for an address wins. `bpfc-flows --dns` shows the name asked for in SRC and DST (the address where there is none), `--dns-details` adds the canonical name in parentheses, and `--json`/`--csv` always carry `src_name`, `dst_name`, `src_cname` and `dst_cname`. Leave `20.bpfc` out of the copy to run flowmon without it. Settings: `DNS_ENTRIES` (responses kept, default 8192, 512 bytes each), `DNS_HOSTS` (addresses, 16384), `DNS_WAIT_MS` (5000), `DNS_ANSWERS` (answer records read per response, 8). The program's comments describe its maps and limits.
 
 `bpfc-flows --help` lists the sort keys and filters. The [bpfcctl](#bpfcctl) output above shows flowmon installed from `%all%`.
 

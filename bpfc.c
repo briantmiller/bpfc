@@ -7791,6 +7791,7 @@ void help(const char *arg0) {
         "-m <dir>"		,"specify directory for BPF maps",
         "-r <map>"		,"dump contents of specified map",
         "-R <map>[,<map>...]"	,"print maps of 64-bit keys joined on their keys: key, then each map's value or -",
+        "-B <map>[@<off>:<len>]"	,"print shared buffer map entries, one '<key> <hex>' line per key read from stdin (bytes off..off+len)",
         "-w <map> <key> <value>"	,"write a 64-bit value under key in a pinned 8-byte map (key/value: a number, 'pack ...'/'hash ...' as for -H, or a prefix for a prefix map)",
         "-x <map> <key>"	,"delete the entry of key (as for -w)",
         "-K '<fields>'"	,"with -r/-R: decode keys as a pack of these fields (-K 'vlan-id ip-src'); values in decimal",
@@ -10321,6 +10322,64 @@ int map_delete_cli(const char *map_name, const char *map_dir, const char *key_s)
  * key's fields decoded (-K), or 0x... without -K; the value's fields (-V),
  * or the value in decimal without -V. A prefix map's key is the prefix.
  */
+/*
+ * bpfc -B <map>[@<offset>:<length>]: prints entries of a shared buffer map
+ * (save-packet-keyed), one per key read from standard input: "<key> <hex>",
+ * the bytes from offset for length (default: the whole value). A key is a
+ * number (decimal or 0x hex) reduced modulo the map's entries, as
+ * save-packet-keyed does. Unreadable keys print "<key> -". For scripts, e.g.
+ * bpfc-flows reading the names flowmon-dns stores.
+ */
+int map_buffer_cli(const char *spec, const char *map_dir) {
+    char name[64];
+    unsigned long off = 0, len = 0;
+    const char *at = strchr(spec, '@');
+    size_t nl = at ? (size_t)(at - spec) : strlen(spec);
+    if (nl == 0 || nl >= sizeof(name)) { fprintf(stderr, "Error: -B: bad map name\n"); return 1; }
+    memcpy(name, spec, nl); name[nl] = 0;
+    if (at) {
+        char *end;
+        off = strtoul(at + 1, &end, 0);
+        if (*end != ':' || !end[1]) { fprintf(stderr, "Error: -B %s: want <map>@<offset>:<length>\n", spec); return 1; }
+        len = strtoul(end + 1, &end, 0);
+        if (*end || len == 0) { fprintf(stderr, "Error: -B %s: want <map>@<offset>:<length>\n", spec); return 1; }
+    }
+    struct bpf_map_info info;
+    int fd = open_map_cli(name, map_dir, &info);
+    if (fd < 0) return 1;
+    if (info.type != BPF_MAP_TYPE_ARRAY || info.key_size != 4 || info.value_size <= 8) {
+        fprintf(stderr, "Error: -B: map '%s' is not a shared buffer map\n", name);
+        close(fd);
+        return 1;
+    }
+    if (!at) len = info.value_size;
+    if (off >= info.value_size || len > info.value_size - off) {
+        fprintf(stderr, "Error: -B: %lu bytes at %lu do not fit the %u-byte entries of '%s'\n",
+                len, off, info.value_size, name);
+        close(fd);
+        return 1;
+    }
+    unsigned char *v = malloc(info.value_size);
+    char *hex = malloc(2 * len + 1);
+    if (!v || !hex) { fprintf(stderr, "Error: out of memory\n"); free(v); free(hex); close(fd); return 1; }
+    char word[64];
+    while (scanf("%63s", word) == 1) {
+        char *end;
+        unsigned long long k = strtoull(word, &end, 0);
+        if (*end) { printf("%s -\n", word); continue; }
+        uint32_t k32 = (uint32_t)(k % info.max_entries);
+        if (bpf_map_lookup_elem_user(fd, &k32, v)) { printf("%s -\n", word); continue; }
+        for (unsigned long i = 0; i < len; i++) {
+            hex[2 * i] = "0123456789abcdef"[v[off + i] >> 4];
+            hex[2 * i + 1] = "0123456789abcdef"[v[off + i] & 15];
+        }
+        hex[2 * len] = 0;
+        printf("%s %s\n", word, hex);
+    }
+    free(v); free(hex); close(fd);
+    return 0;
+}
+
 int map_dump_cli(const char *map_name, const char *map_dir, const char *klay, const char *vlay) {
     struct bpf_map_info info;
     int fd = open_map_cli(map_name, map_dir, &info);
@@ -12748,7 +12807,7 @@ int main(int argc, char **argv) {
     int pri = 0;
     char *iface = NULL, *dir = "ingress", *instr = NULL; int clean = 0;
     char *filename = NULL;
-    char *read_map = NULL, *join_maps = NULL;
+    char *read_map = NULL, *join_maps = NULL, *buffer_map = NULL;
     char *write_map = NULL, *write_key = NULL, *write_val = NULL;
     char *del_map = NULL, *del_key = NULL, *key_text = NULL, *klay = NULL, *vlay = NULL;
     char *fe_force = NULL, *gen_out = NULL;
@@ -12756,7 +12815,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         /* Options that take a value must not run past the end of argv. */
         int needs_arg = !strcmp(argv[i],"-i") || !strcmp(argv[i],"-d") || !strcmp(argv[i],"-p") ||
-                        !strcmp(argv[i],"-m") || !strcmp(argv[i],"-r") || !strcmp(argv[i],"-R") || !strcmp(argv[i],"-f") ||
+                        !strcmp(argv[i],"-m") || !strcmp(argv[i],"-r") || !strcmp(argv[i],"-R") || !strcmp(argv[i],"-B") || !strcmp(argv[i],"-f") ||
                         !strcmp(argv[i],"-n") || !strcmp(argv[i],"-s") || !strcmp(argv[i],"-L") ||
                         !strcmp(argv[i],"-H") || !strcmp(argv[i],"-K") || !strcmp(argv[i],"-V") ||
                         !strcmp(argv[i],"-F") || !strcmp(argv[i],"-G");
@@ -12776,6 +12835,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i],"-m")==0) snprintf(bpf_map_dir, sizeof(bpf_map_dir), "%s", argv[++i]);
         else if (strcmp(argv[i],"-r")==0) read_map = argv[++i];
         else if (strcmp(argv[i],"-R")==0) join_maps = argv[++i];
+        else if (strcmp(argv[i],"-B")==0) buffer_map = argv[++i];
         else if (strcmp(argv[i],"-w")==0) {
             if (i + 3 >= argc) { fprintf(stderr, "Error: -w requires <map> <key> <value>\n"); return 1; }
             write_map = argv[++i]; write_key = argv[++i]; write_val = argv[++i];
@@ -12807,6 +12867,8 @@ int main(int argc, char **argv) {
         return map_write_cli(write_map, bpf_map_dir, write_key, write_val);
     if (del_map)
         return map_delete_cli(del_map, bpf_map_dir, del_key);
+    if (buffer_map)
+        return map_buffer_cli(buffer_map, bpf_map_dir);
     if (read_map)
         return map_dump_cli(read_map, bpf_map_dir, klay, vlay);
     if (join_maps) {

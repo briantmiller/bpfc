@@ -111,6 +111,15 @@ any that fail or warn. A program that no longer compiles keeps running its
 - `encap.bpfc` (in `/etc/bpfc/include`): `encap-ip4 OFF ENC` finds the
   innermost IPv4 header behind any stack of common layer 2-4
   encapsulations and records the stack, for any program to use.
+- flowmon-dns (`20.bpfc` next to flowmon): DNS names for flows. From DNS
+  responses on port 53 (UDP and TCP, inside encapsulations) to queries the
+  host saw, it records each A record's address with the name asked for and
+  the canonical name (end of the CNAME chain). `bpfc-flows --dns` shows
+  names in SRC/DST, `--dns-details` adds the canonical name, `--filter
+  name=`; `--json`/`--csv` always carry `src_name`, `dst_name`,
+  `src_cname` and `dst_cname`.
+- `bpfc -B <map>[@<offset>:<length>]` prints shared buffer map entries for
+  keys read from standard input, as hex, for scripts.
 - flowmon reads the flow inside encapsulations (see Incompatible changes),
   and `bpfc-flows` shows the layers in a new ENCAP column (`encap` in
   `--json`/`--csv`), with `--filter encap=gre|none` and `--sort encap`.
@@ -126,6 +135,9 @@ any that fail or warn. A program that no longer compiles keeps running its
 - `debug-log` kept only the first word of its message.
 
 ### Tests
+- flowmon-dns: A records, CNAME chains (written out and compressed), TCP,
+  GRE, a response without its query, a long name, most recent answer,
+  `--dns`, `--dns-details`, the name filter and CSV/JSON fields.
 - flowmon: about 30 encapsulations and combinations sent through a packet
   socket on lo, each checked for its inner flow and ENCAP; TCP tracking
   inside GRE; the outer flow for an unknown GRE payload, an outer fragment

@@ -178,6 +178,14 @@ fi
 %{_docdir}/%{name}-programs/
 
 %changelog
+* Thu Dec 10 2026 bpfc maintainers <brun064@gmail.com> - @VERSION@-@RELEASE@
+- flowmon-dns (flowmon's 20.bpfc): IPv4 address -> DNS name from responses
+  on port 53 (UDP, TCP, inside encapsulations) to queries seen here
+  (-s DNS_MATCH=0: any response): the name asked for and the canonical name.
+  Maps FM_DNS_NAME (ring of DNS_ENTRIES names), FM_DNS_IP, FM_DNS_SEQ,
+  FM_DNS_PEND, FM_DNS_STAT. bpfc-flows --dns, --dns-details,
+  --filter name=; src_name, dst_name, src_cname, dst_cname in --json/--csv
+- bpfc -B <map>[@off:len]: shared buffer map entries for keys on stdin, hex
 * Wed Dec 09 2026 bpfc maintainers <brun064@gmail.com> - @VERSION@-@RELEASE@
 - flowmon: a flow is the innermost IPv4 header behind VLAN tags, PPPoE
   (RFC 5578 in-band credits included), PPP, MPLS and pseudowires, GRE
