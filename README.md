@@ -508,6 +508,8 @@ See [programs/linkcap/DESIGN.md](programs/linkcap/DESIGN.md) for the frames, the
 
 A TC program for both hooks of every interface that records each IPv4 flow: bytes and packets in each direction, first and last seen, the interfaces and MACs it used, its VLAN and DSCP. For TCP it also tells retransmissions (data that already passed this point: loss downstream, or spurious) from loss (holes in the sequence space: loss upstream), and doesn't count reordering within `FM_REORDER_MS` (default 10 ms) as loss. `bpfc-flows` shows the flows like `top`, with rates since the previous sample.
 
+The flow is the innermost IPv4 header, behind any stack of VLAN tags, PPPoE (RFC 5578 in-band credits included), PPP, MPLS and pseudowires, GRE (PPTP and ERSPAN too), VXLAN, Geneve, IP-in-IP, L2TPv2, GTP-U and MPLS- or GRE-in-UDP, over IPv4 or IPv6. The ENCAP column lists the layers in front of it, outermost first: `pppoe`, `vlan/pppoe`, `pppoe/gre`, `gre/eth/vlan`, `mpls/pw`, `udp/mpls`. The same inner flow in two encapsulations is two flows. `-s FM_DECAP=0` counts outer headers only, as before. The parser is `encap.bpfc` in `/etc/bpfc/include` (its comments list each layer and its limits), and other programs can use its `encap-ip4` macro.
+
 ```bash
 cp -r /usr/share/doc/bpfc-programs/flowmon/examples/interfaces.d/%all% /etc/bpfc/interfaces.d/
 systemctl reload bpfcd
@@ -515,6 +517,7 @@ bpfc-flows                                   # flows seen in the last 60 s, busi
 bpfc-flows -w 2 --limit 20                   # refresh every 2 s
 bpfc-flows -t --filter proto=tcp --sort retrans-pct    # TCP retransmission and loss columns
 bpfc-flows --filter src=10.1.0.0/16 --filter dscp=ef --json
+bpfc-flows --filter encap=pppoe --sort encap  # flows inside PPPoE sessions
 ```
 
 `bpfc-flows --help` lists the sort keys and filters. The [bpfcctl](#bpfcctl) output above shows flowmon installed from `%all%`.

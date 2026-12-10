@@ -71,6 +71,19 @@ any that fail or warn. A program that no longer compiles keeps running its
   purpose.
 - `calc bswap` on a field value that `get` stored.
 
+**flowmon.**
+- **A flow is the innermost IPv4 header**, found behind VLAN tags, PPPoE
+  (with RFC 5578 in-band credits), PPP, MPLS and pseudowires, GRE, VXLAN,
+  Geneve, IP-in-IP, L2TP, GTP-U and more. The stack of layers is part of the
+  flow, so the same inner flow plain and inside GRE is two flows. A GRE or
+  VXLAN tunnel used to be one flow of its outer addresses. `-s FM_DECAP=0`
+  keeps the old view.
+- The flow key is now a hash of the inner 5-tuple, TOS, ICMP type and
+  encapsulation, so existing flows start new entries after the upgrade.
+- The program needs `encap.bpfc` from `/etc/bpfc/include` (the
+  bpfc-programs package installs it); run from the source tree, pass
+  `-L programs/flowmon/include`.
+
 **Generated programs.**
 - **linkcap and dataplane programs from 0.1.x are regenerated** with the
   same settings. linkcap deletes its maps (their MAC keys changed form);
@@ -94,6 +107,13 @@ any that fail or warn. A program that no longer compiles keeps running its
 - The portscan guard tracks UDP connections in reverse and has a
   configurable prefix length.
 - `set len` is documented: it trims or extends the packet.
+- A program may use 64 maps (the kernel's limit), up from 16.
+- `encap.bpfc` (in `/etc/bpfc/include`): `encap-ip4 OFF ENC` finds the
+  innermost IPv4 header behind any stack of common layer 2-4
+  encapsulations and records the stack, for any program to use.
+- flowmon reads the flow inside encapsulations (see Incompatible changes),
+  and `bpfc-flows` shows the layers in a new ENCAP column (`encap` in
+  `--json`/`--csv`), with `--filter encap=gre|none` and `--sort encap`.
 
 ### Fixed
 - `get` of a field into a variable wider than the field (see Byte order).
@@ -106,6 +126,10 @@ any that fail or warn. A program that no longer compiles keeps running its
 - `debug-log` kept only the first word of its message.
 
 ### Tests
+- flowmon: about 30 encapsulations and combinations sent through a packet
+  socket on lo, each checked for its inner flow and ENCAP; TCP tracking
+  inside GRE; the outer flow for an unknown GRE payload, an outer fragment
+  and a walk deeper than `ENCAP_DEPTH`.
 - New `fields` suite: every packet and skb field checked by what programs
   compute, about 1,200 checks.
 - New `values` suite.

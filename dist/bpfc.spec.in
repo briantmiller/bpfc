@@ -178,6 +178,17 @@ fi
 %{_docdir}/%{name}-programs/
 
 %changelog
+* Wed Dec 09 2026 bpfc maintainers <brun064@gmail.com> - @VERSION@-@RELEASE@
+- flowmon: a flow is the innermost IPv4 header behind VLAN tags, PPPoE
+  (RFC 5578 in-band credits included), PPP, MPLS and pseudowires, GRE
+  (also PPTP and ERSPAN), VXLAN, Geneve, IP-in-IP/sit/ip6tnl, L2TPv2,
+  GTP-U and MPLS/GRE-in-UDP, over IPv4 or IPv6; the layers are part of the
+  flow (map FM_ENC, 17 maps per program). -s FM_DECAP=0: outer header only;
+  -s ENCAP_DEPTH=n (default 8, at most 12). The parser is encap.bpfc in
+  /etc/bpfc/include (macro encap-ip4), usable by other programs
+- bpfc-flows: ENCAP column (encap in --json/--csv: the layers outermost
+  first, joined with /), --filter encap=<substring|none>, --sort encap
+- bpfc: a program may use 64 maps (was 16)
 * Sat Nov 21 2026 bpfc maintainers <brun064@gmail.com> - @VERSION@-@RELEASE@
 - Frontends: <priority>.<type> program files are translated into bpfc by
   /etc/bpfc/frontends/<type> or /usr/libexec/bpfc/frontends/<type> (any

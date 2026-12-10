@@ -1,0 +1,387 @@
+# encap.bpfc: find the innermost IPv4 header behind any stack of common
+# layer 2-4 encapsulations, and record the stack.
+#
+#   include encap.bpfc;
+#   decl IPO 4; decl ENC 8;
+#   encap-ip4 IPO ENC;
+#   if IPO ne 65535;
+#     # the IPv4 header starts at frame offset %IPO: read it with
+#     # get bytes %X <len> V (X = IPO + field offset)
+#   end-if;
+#
+# encap-ip4 OFF ENC sets OFF to the frame offset of the innermost IPv4 header
+# it can reach, or 65535 when the packet holds none, and ENC (8 bytes) to the
+# layers in front of that header: one 5-bit code per layer, the outermost in
+# the highest bits (ENC = 0: no encapsulation). bpfc-flows prints them
+# outermost first, joined with "/" (gre/eth/vlan, udp/mpls, ...):
+#
+#    1 vlan    802.1Q / 802.1ad / 0x9100 tag, in the frame or offloaded
+#              (the outer tag TC sees in the skb; one with VLAN ID 0 is missed
+#              when another tag follows it in the frame)
+#    2 pppoe   PPPoE session (RFC 2516; its PPP header is part of it), also
+#              with an RFC 5578 in-band Credits TLV in front of the PPP frame
+#    3 ppp     PPP header where something else announced it (GRE protocol
+#              0x880B, as in PPTP; a PPP device, whose frames start at IP)
+#    4 mpls    MPLS label stack (any depth up to 8 labels; EtherType, GRE,
+#              IP protocol 137 or MPLS-in-UDP)
+#    5 pw      MPLS pseudowire carrying Ethernet, with control word (first
+#              nibble 0) or without one (a first nibble other than 0, 1, 4, 6)
+#    6 gre     GRE (RFC 2784/2890, any of checksum, key and sequence) and
+#              enhanced GRE version 1 (PPTP)
+#    7 vxlan   VXLAN (UDP 4789 or 8472; carries Ethernet)
+#    8 geneve  Geneve (UDP 6081, with options)
+#    9 ipip    IPv4 header carrying IPv4 (IP protocol 4)
+#   10 sit     IPv4 header carrying IPv6 (IP protocol 41)
+#   11 ip6tnl  IPv6 header carrying IPv4 or IPv6
+#   12 l2tp    L2TPv2 data (UDP 1701, either port; carries PPP)
+#   13 gtpu    GTP-U G-PDU (UDP 2152, extension headers included)
+#   14 udp     UDP with no header of its own: MPLS-in-UDP (6635), GRE-in-UDP (4754)
+#   15 eth     Ethernet header announced by a protocol field (GRE 0x6558, as
+#              in gretap/NVGRE); implied in vxlan, geneve, pw and erspan
+#   16 erspan  ERSPAN type I, II and III in GRE (mirrored Ethernet frames)
+#
+# GRE, VXLAN, Geneve, GTP-U, L2TP and the UDP encapsulations are found over
+# IPv4 and IPv6. When a layer cannot be read further (an unknown protocol, an
+# IP fragment, an encrypted payload, more layers than ENCAP_DEPTH), the
+# innermost IPv4 header reached so far is the answer, with the layers in front
+# of it: a GRE packet carrying IPX is the outer IPv4 flow, protocol 47.
+# IPv6 is walked through but never the answer (OFF stays on the last IPv4).
+#
+# Settings (-s NAME=value):
+#   ENCAP_DEPTH       headers walked, 1-12 (default 8; each costs instructions)
+#   ENCAP_VXLAN_PORT, ENCAP_VXLAN_PORT2 (4789, 8472), ENCAP_GENEVE_PORT (6081),
+#   ENCAP_GTPU_PORT (2152), ENCAP_L2TP_PORT (1701), ENCAP_MPLSUDP_PORT (6635),
+#   ENCAP_GREUDP_PORT (4754)
+#
+# An outer tag that TC sees offloaded takes no step of the walk, so near
+# ENCAP_DEPTH a packet may be walked to its end on one hook and not the other.
+#
+# Limits: IPv6 extension headers end the walk; L2TPv3 (its cookie length is
+# not in the packet) and VXLAN-GPE are not decoded; an MPLS pseudowire without
+# control word whose Ethernet destination MAC starts with nibble 4 or 6 reads
+# as IP (the reason RFC 4448 recommends the control word).
+#
+# Variables used: EC_* (declared and freed by encap-ip4).
+
+const ENCAP_DEPTH 8;
+const ENCAP_VXLAN_PORT 4789;
+const ENCAP_VXLAN_PORT2 8472;
+const ENCAP_GENEVE_PORT 6081;
+const ENCAP_GTPU_PORT 2152;
+const ENCAP_L2TP_PORT 1701;
+const ENCAP_MPLSUDP_PORT 6635;
+const ENCAP_GREUDP_PORT 4754;
+
+# What is at EC_O, besides EtherTypes (0x0800, 0x86DD, 0x8100, 0x8864, 0x8847,
+# 0x6558): these are below 0x0600, where no EtherType is.
+const EC_N_PPP 1;
+const EC_N_ETH 2;
+const EC_N_GRE 3;
+const EC_N_VXLAN 4;
+const EC_N_GENEVE 5;
+const EC_N_GTPU 6;
+const EC_N_L2TP 7;
+
+# Appends layer code C (at most 12 layers fit).
+define encap-push C;
+  if EC_L lt 12;
+    calc lsh EC_E 5; calc or EC_E $C; calc add EC_L 1;
+  end-if;
+end-define;
+
+# EC_N = 0x0800 or 0x86DD from the IP version nibble at EC_O, else 0.
+define encap-ip-version;
+  get bytes %EC_O 1 EC_B; calc rsh EC_B 4;
+  if EC_B eq 4; set val EC_N 0x0800; end-if;
+  if EC_B eq 6; set val EC_N 0x86DD; end-if;
+end-define;
+
+define encap-ip4 OUT_OFF OUT_ENC;
+  decl EC_O 4;      # offset of the header being read
+  decl EC_N 4;      # what it is: an EtherType or EC_N_*; 0 = stop
+  decl EC_C 4;      # the same, for this step
+  decl EC_E 8;      # layer codes
+  decl EC_L 1;      # layers in EC_E
+  decl EC_IP 4;     # innermost IPv4 header so far (65535: none)
+  decl EC_IE 8;     # EC_E when it was found
+  decl EC_B 4; decl EC_T 4; decl EC_X 4; decl EC_P 1; decl EC_L4 4; decl EC_V6 1; decl EC_D 1;
+  set val EC_IP 65535;
+
+  when $L3OFF == 14;
+    set val EC_O 14; get bytes 12 2 EC_N;
+    # A tag that TC sees offloaded (in the skb, not the frame) is a layer too:
+    # a VLAN ID is offloaded, and so is a tag when the frame has none at 12.
+    get vlan-id EC_T;
+    if EC_T ne 0; set val EC_X 1; end-if;
+    match vlan; set val EC_B 1; end-match;
+    match qinq; set val EC_B 1; end-match;
+    if EC_B eq 1;
+      set val EC_X 1;
+      if EC_N eq 0x8100; set val EC_X 0; end-if;
+      if EC_N eq 0x88A8; set val EC_X 0; end-if;
+      if EC_N eq 0x9100; set val EC_X 0; end-if;
+      if EC_T ne 0; set val EC_X 1; end-if;
+    end-if;
+    if EC_X eq 1; encap-push 1; end-if;
+    set val EC_B 0; set val EC_X 0;
+  otherwise;
+    set val EC_O 0; encap-ip-version;
+    when defined(IFTYPE);
+      when $IFTYPE == 512;
+        encap-push 3;       # a PPP device: the PPP header is gone already
+      end-when;
+    end-when;
+  end-when;
+
+  repeat $ENCAP_DEPTH;
+    if EC_N eq 0; break-repeat; end-if;
+    set val EC_C %EC_N; set val EC_N 0; set val EC_D 0;
+
+    if EC_C eq 0x88A8; set val EC_C 0x8100; end-if;
+    if EC_C eq 0x9100; set val EC_C 0x8100; end-if;
+    if EC_C eq 0x8848; set val EC_C 0x8847; end-if;
+
+    # VLAN tag: TCI, then the EtherType
+    if EC_C eq 0x8100;
+      get bytes %EC_O 4 EC_T; calc and EC_T 0xffff;
+      set val EC_N %EC_T; calc add EC_O 4;
+      encap-push 1;
+    end-if;
+
+    # PPPoE session: ver/type 0x11, code 0, session id, length, then PPP. An
+    # RFC 5578 in-band Credits TLV (type 0x0106) may come before the PPP frame
+    # (0x0106 is no PPP protocol: those end in an odd byte).
+    if EC_C eq 0x8864;
+      get bytes %EC_O 2 EC_T;
+      if EC_T eq 0x1100;
+        calc add EC_O 6;
+        get bytes %EC_O 4 EC_T; set val EC_X %EC_T; calc rsh EC_X 16;
+        if EC_X eq 0x0106;
+          calc and EC_T 0xffff; calc add EC_O 4; calc add EC_O %EC_T;
+        end-if;
+        set val EC_N $EC_N_PPP;
+        encap-push 2;
+      end-if;
+    end-if;
+
+    # PPP protocol field, after an optional FF 03 (address, control) and
+    # possibly compressed to one byte (PFC: the first byte is odd)
+    if EC_C eq $EC_N_PPP;
+      get bytes %EC_O 2 EC_T;
+      if EC_T eq 0xff03; calc add EC_O 2; get bytes %EC_O 2 EC_T; end-if;
+      set val EC_X %EC_T; calc rsh EC_X 8;
+      set val EC_B %EC_X; calc and EC_B 1;
+      if EC_B eq 1;
+        set val EC_T %EC_X; calc add EC_O 1;
+      else;
+        calc add EC_O 2;
+      end-if;
+      if EC_T eq 0x0021; set val EC_N 0x0800; end-if;
+      if EC_T eq 0x0057; set val EC_N 0x86DD; end-if;
+      if EC_T eq 0x0281; set val EC_N 0x8847; end-if;
+      if EC_T eq 0x0283; set val EC_N 0x8847; end-if;
+    end-if;
+
+    # MPLS: labels to the bottom of the stack, then IPv4, IPv6, or a
+    # pseudowire (control word, or Ethernet without one)
+    if EC_C eq 0x8847;
+      encap-push 4;
+      set val EC_D 2;
+      repeat 8;
+        get bytes %EC_O 4 EC_T; calc add EC_O 4;
+        calc and EC_T 0x100;
+        if EC_T ne 0; set val EC_D 3; break-repeat; end-if;
+      end-repeat;
+      if EC_D eq 3;
+        get bytes %EC_O 1 EC_B; calc rsh EC_B 4;
+        if EC_B eq 4; set val EC_N 0x0800; end-if;
+        if EC_B eq 6; set val EC_N 0x86DD; end-if;
+        if EC_B eq 0; calc add EC_O 4; end-if;
+        set val EC_X 1;
+        if EC_B eq 1; set val EC_X 0; end-if;      # PW associated channel (OAM)
+        if EC_B eq 4; set val EC_X 0; end-if;
+        if EC_B eq 6; set val EC_X 0; end-if;
+        if EC_X eq 1;
+          set val EC_N $EC_N_ETH;
+          encap-push 5;
+        end-if;
+      end-if;
+      set val EC_D 0;
+    end-if;
+
+    # GRE: flags and version, protocol, then checksum (C or R), key (K),
+    # sequence (S) and, in version 1, acknowledgment (A)
+    if EC_C eq $EC_N_GRE;
+      get bytes %EC_O 4 EC_T;
+      set val EC_X %EC_T; calc rsh EC_X 16;  # flags and version
+      calc and EC_T 0xffff;                  # protocol
+      set val EC_B %EC_X; calc and EC_B 0x4007;
+      set val EC_L4 4;
+      if EC_B le 1;                          # no routing, version 0 or 1
+        set val EC_B %EC_X; calc and EC_B 0x8000;
+        if EC_B ne 0; calc add EC_L4 4; end-if;
+        set val EC_B %EC_X; calc and EC_B 0x2000;
+        if EC_B ne 0; calc add EC_L4 4; end-if;
+        set val EC_B %EC_X; calc and EC_B 0x1000;
+        if EC_B ne 0; calc add EC_L4 4; end-if;
+        set val EC_B %EC_X; calc and EC_B 0x0081;
+        if EC_B eq 0x0081; calc add EC_L4 4; end-if;
+        encap-push 6;
+        calc add EC_O %EC_L4;
+        set val EC_N %EC_T;
+        if EC_T eq 0x880B; set val EC_N $EC_N_PPP; encap-push 3; end-if;
+        if EC_T eq 0x88BE;                   # ERSPAN I (no S bit) or II (8 bytes)
+          set val EC_B %EC_X; calc and EC_B 0x1000;
+          if EC_B ne 0; calc add EC_O 8; end-if;
+          set val EC_N $EC_N_ETH; encap-push 16;
+        end-if;
+        if EC_T eq 0x22EB;                   # ERSPAN III: 12 bytes, + 8 with O
+          set val EC_X %EC_O; calc add EC_X 11; get bytes %EC_X 1 EC_B; calc and EC_B 1;
+          calc add EC_O 12;
+          if EC_B eq 1; calc add EC_O 8; end-if;
+          set val EC_N $EC_N_ETH; encap-push 16;
+        end-if;
+      end-if;
+    end-if;
+
+    # VXLAN: flags with I set, 24 reserved bits, VNI, then Ethernet
+    if EC_C eq $EC_N_VXLAN;
+      get bytes %EC_O 1 EC_B; calc and EC_B 0x08;
+      if EC_B ne 0;
+        calc add EC_O 8; set val EC_N $EC_N_ETH;
+        encap-push 7;
+      end-if;
+    end-if;
+
+    # Geneve: version 0, options length in 4-byte words, protocol
+    if EC_C eq $EC_N_GENEVE;
+      get bytes %EC_O 4 EC_T;
+      set val EC_B %EC_T; calc rsh EC_B 24;
+      set val EC_X %EC_B; calc rsh EC_X 6;
+      if EC_X eq 0;
+        calc and EC_B 0x3f; calc lsh EC_B 2; calc add EC_O 8; calc add EC_O %EC_B;
+        calc and EC_T 0xffff; set val EC_N %EC_T;
+        if EC_T eq 0x6558; set val EC_N $EC_N_ETH; end-if;
+        encap-push 8;
+      end-if;
+    end-if;
+
+    # GTP-U: version 1, PT 1, message G-PDU (0xFF); 4 more bytes with E, S or
+    # PN, then up to 2 extension headers (length in 4-byte words, next type
+    # in their last byte)
+    if EC_C eq $EC_N_GTPU;
+      get bytes %EC_O 2 EC_T;
+      set val EC_B %EC_T; calc and EC_B 0xf0ff;
+      if EC_B eq 0x30ff;
+        set val EC_L4 8;
+        set val EC_B %EC_T; calc and EC_B 0x0700;
+        if EC_B ne 0; set val EC_L4 12; end-if;
+        calc and EC_T 0x0400;
+        if EC_T ne 0;
+          set val EC_X %EC_O; calc add EC_X 11; get bytes %EC_X 1 EC_P;
+          repeat 2;
+            if EC_P eq 0; break-repeat; end-if;
+            set val EC_X %EC_O; calc add EC_X %EC_L4; get bytes %EC_X 1 EC_B;
+            if EC_B eq 0; set val EC_P 0; set val EC_L4 0; break-repeat; end-if;
+            calc lsh EC_B 2; calc add EC_L4 %EC_B;
+            set val EC_X %EC_O; calc add EC_X %EC_L4; calc sub EC_X 1; get bytes %EC_X 1 EC_P;
+          end-repeat;
+          if EC_P ne 0; set val EC_L4 0; end-if;   # more extension headers than read
+        end-if;
+        if EC_L4 ne 0;
+          calc add EC_O %EC_L4;
+          encap-ip-version;
+          if EC_N ne 0; encap-push 13; end-if;
+        end-if;
+      end-if;
+    end-if;
+
+    # L2TPv2 data message: flags (T clear, version 2), optional length (L),
+    # tunnel and session id, optional Ns/Nr (S), optional offset (O), then PPP
+    if EC_C eq $EC_N_L2TP;
+      get bytes %EC_O 2 EC_T;
+      set val EC_B %EC_T; calc and EC_B 0x800f;
+      if EC_B eq 2;
+        set val EC_L4 6;
+        set val EC_B %EC_T; calc and EC_B 0x4000;
+        if EC_B ne 0; calc add EC_L4 2; end-if;
+        set val EC_B %EC_T; calc and EC_B 0x0800;
+        if EC_B ne 0; calc add EC_L4 4; end-if;
+        set val EC_B %EC_T; calc and EC_B 0x0200;
+        if EC_B ne 0;
+          set val EC_X %EC_O; calc add EC_X %EC_L4; get bytes %EC_X 2 EC_B;
+          calc add EC_L4 2; calc add EC_L4 %EC_B;
+        end-if;
+        calc add EC_O %EC_L4; set val EC_N $EC_N_PPP;
+        encap-push 12;
+      end-if;
+    end-if;
+
+    # Ethernet: announced (GRE 0x6558: a layer of its own) or implied
+    if EC_C eq 0x6558; encap-push 15; set val EC_C $EC_N_ETH; end-if;
+    if EC_C eq $EC_N_ETH;
+      set val EC_X %EC_O; calc add EC_X 12; get bytes %EC_X 2 EC_N;
+      calc add EC_O 14;
+    end-if;
+
+    # IPv4: a candidate answer; its protocol is looked at below
+    if EC_C eq 0x0800;
+      get bytes %EC_O 1 EC_B;
+      set val EC_T %EC_B; calc rsh EC_T 4; calc and EC_B 15;
+      if EC_T eq 4;
+        if EC_B ge 5;
+          set val EC_IP %EC_O; set val EC_IE %EC_E;
+          calc lsh EC_B 2; set val EC_L4 %EC_O; calc add EC_L4 %EC_B;
+          set val EC_X %EC_O; calc add EC_X 6; get bytes %EC_X 2 EC_T; calc and EC_T 0x3fff;
+          if EC_T eq 0;                    # a fragment has no inner packet to read
+            set val EC_X %EC_O; calc add EC_X 9; get bytes %EC_X 1 EC_P;
+            set val EC_V6 0; set val EC_D 1;
+          end-if;
+        end-if;
+      end-if;
+    end-if;
+
+    # IPv6 (no extension headers)
+    if EC_C eq 0x86DD;
+      get bytes %EC_O 1 EC_B; calc rsh EC_B 4;
+      if EC_B eq 6;
+        set val EC_X %EC_O; calc add EC_X 6; get bytes %EC_X 1 EC_P;
+        set val EC_L4 %EC_O; calc add EC_L4 40;
+        set val EC_V6 1; set val EC_D 1;
+      end-if;
+    end-if;
+
+    # What the IP header carries (EC_P at EC_L4)
+    if EC_D eq 1;
+      if EC_P eq 4;
+        set val EC_O %EC_L4; set val EC_N 0x0800;
+        if EC_V6 eq 1; encap-push 11; else; encap-push 9; end-if;
+      end-if;
+      if EC_P eq 41;
+        set val EC_O %EC_L4; set val EC_N 0x86DD;
+        if EC_V6 eq 1; encap-push 11; else; encap-push 10; end-if;
+      end-if;
+      if EC_P eq 47; set val EC_O %EC_L4; set val EC_N $EC_N_GRE; end-if;
+      if EC_P eq 137; set val EC_O %EC_L4; set val EC_N 0x8847; end-if;
+      if EC_P eq 17;
+        get bytes %EC_L4 4 EC_T;
+        set val EC_X %EC_T; calc rsh EC_X 16;    # source port
+        calc and EC_T 0xffff;                    # destination port
+        set val EC_O %EC_L4; calc add EC_O 8;
+        if EC_T eq $ENCAP_VXLAN_PORT; set val EC_N $EC_N_VXLAN; end-if;
+        if EC_T eq $ENCAP_VXLAN_PORT2; set val EC_N $EC_N_VXLAN; end-if;
+        if EC_T eq $ENCAP_GENEVE_PORT; set val EC_N $EC_N_GENEVE; end-if;
+        if EC_T eq $ENCAP_GTPU_PORT; set val EC_N $EC_N_GTPU; end-if;
+        if EC_T eq $ENCAP_L2TP_PORT; set val EC_N $EC_N_L2TP; end-if;
+        if EC_X eq $ENCAP_L2TP_PORT; set val EC_N $EC_N_L2TP; end-if;
+        if EC_T eq $ENCAP_MPLSUDP_PORT; set val EC_N 0x8847; encap-push 14; end-if;
+        if EC_T eq $ENCAP_GREUDP_PORT; set val EC_N $EC_N_GRE; encap-push 14; end-if;
+      end-if;
+    end-if;
+  end-repeat;
+
+  set val $OUT_OFF %EC_IP;
+  set val $OUT_ENC %EC_IE;
+  free EC_O; free EC_N; free EC_C; free EC_E; free EC_L; free EC_IP; free EC_IE;
+  free EC_B; free EC_T; free EC_X; free EC_P; free EC_L4; free EC_V6; free EC_D;
+end-define;

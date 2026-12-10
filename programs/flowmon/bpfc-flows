@@ -18,7 +18,7 @@ Usage: bpfc-flows [options]
   --active SEC            show flows seen during the last SEC seconds (0 disables age filtering)
   --sort FIELD            bps-in|bps-out|bps-total|bytes-in|bytes-out|bytes-total|
                           packets-in|packets-out|packets-total|last-seen|src|dst|proto|
-                          sport|dport|vlan|dscp|ingress|egress|retrans|retrans-pct|loss|loss-pct
+                          sport|dport|vlan|dscp|encap|ingress|egress|retrans|retrans-pct|loss|loss-pct
   --reverse               reverse the selected sort (default: largest/latest first)
   --limit N               display at most N flows after filtering/sorting
   --filter FIELD=VALUE    repeatable; all must match. Fields:
@@ -27,6 +27,7 @@ Usage: bpfc-flows [options]
                             dscp                number or name (ef, af41, cs1)
                             sport, dport, icmp, vlan, ethertype   number (decimal or 0x)
                             ingress, egress, mac                  substring
+                            encap               substring (gre, pppoe, vxlan), or none
                             min-bps-in, min-bps-out, min-bps-total  bits/s, K/M/G suffix
                             min-retrans, min-loss             all-time retransmissions / loss events
                             min-retrans-pct, min-loss-pct     current sample, percent (0.5)
@@ -41,7 +42,10 @@ Usage: bpfc-flows [options]
   -h, --help              show this help
 
 Notes: source/destination metadata is fixed by the first observed packet for a
-flow. In/out mean TC ingress/egress observations on this host, not necessarily
+flow. A flow is the innermost IPv4 header (inside GRE, PPPoE, MPLS, VXLAN, ...);
+ENCAP lists the layers in front of it, outermost first (vlan/pppoe, gre/eth),
+and the same inner flow in different encapsulations is shown once for each.
+The MAC, EtherType and VLAN columns are those of the outer frame. In/out mean TC ingress/egress observations on this host, not necessarily
 wire-unique packets on stacked bridge/bond devices; packets are GRO/GSO packets
 as the hook sees them. Rates are since the previous sample (the previous run,
 or the previous refresh with -w).
@@ -119,7 +123,7 @@ FNAMES=(flow_key src dst protocol protocol_number tos dscp dscp_name
   ingress_interface ingress_ifindex ingress_skb_ingress
   egress_interface egress_ifindex egress_skb_ingress
   ingress_src_mac ingress_dst_mac ingress_ethertype ingress_vlan
-  egress_src_mac egress_dst_mac egress_ethertype egress_vlan)
+  egress_src_mac egress_dst_mac egress_ethertype egress_vlan encap)
 NBASE=${#FNAMES[@]}
 FNAMES+=(tcp_retrans_pkts tcp_loss_events tcp_retrans_pct_now tcp_loss_pct_now)
 TCP_DIR_FIELDS=(hook data_bytes retrans_pkts retrans_bytes retrans_pct loss_events loss_bytes
@@ -134,11 +138,11 @@ done
 declare -A SORT_VAR=([bps-in]=bps_in [bps-out]=bps_out [bps-total]=bps_total
   [bytes-in]=bi [bytes-out]=bo [bytes-total]=bt [packets-in]=pi [packets-out]=po
   [packets-total]=pt [last-seen]=last [src]=src_num [dst]=dst_num [proto]=proto
-  [sport]=sport [dport]=dport [vlan]=vlan [dscp]=dscp [ingress]=iifn [egress]=eifn
+  [sport]=sport [dport]=dport [vlan]=vlan [dscp]=dscp [encap]=encs [ingress]=iifn [egress]=eifn
   [retrans]=rtx_all [retrans-pct]=rtx100 [loss]=loss_all [loss-pct]=loss100)
 [[ -n ${SORT_VAR[$SORT]:-} ]] || die "unknown sort field: $SORT"
 SORT_KEY=${SORT_VAR[$SORT]}
-case $SORT_KEY in proto|iifn|eifn) SORT_TYPE=s;; *) SORT_TYPE=g;; esac
+case $SORT_KEY in proto|iifn|eifn|encs) SORT_TYPE=s;; *) SORT_TYPE=g;; esac
 
 declare -A DSCP_NAME=([0]=0 [1]=LE [8]=CS1 [10]=AF11 [12]=AF12 [14]=AF13 [16]=CS2 [18]=AF21
   [20]=AF22 [22]=AF23 [24]=CS3 [26]=AF31 [28]=AF32 [30]=AF33 [32]=CS4 [34]=AF41 [36]=AF42
@@ -200,6 +204,7 @@ for f in ${FILTERS[@]+"${FILTERS[@]}"}; do
       else b="sub $b"; fi;;
     proto) if [[ $b =~ ^[0-9]+$ ]]; then b="num $((10#$b))"; else b="sub $b"; fi;;
     ingress|egress|mac) ;;
+    encap) [[ $b != - ]] || b=none;;
     dscp|sport|dport|icmp|vlan|ethertype)
       if [[ $a == dscp && -n ${DSCP_NUM[$b]:-} ]]; then b=${DSCP_NUM[$b]}
       elif [[ $b =~ ^0x[0-9a-f]+$ ]]; then b=$((b))
@@ -235,6 +240,7 @@ row_matches() {
       ingress) [[ ${iifn,,} == *"$b"* ]] || return 1;;
       egress) [[ ${eifn,,} == *"$b"* ]] || return 1;;
       mac) [[ "$ismac $idmac $esmac $edmac" == *"$b"* ]] || return 1;;
+      encap) if [[ $b == none ]]; then [[ -z $encs ]] || return 1; else [[ $encs == *"$b"* ]] || return 1; fi;;
       dscp) (( dscp == b )) || return 1;;
       sport) (( sport == b )) || return 1;;
       dport) (( dport == b )) || return 1;;
@@ -254,9 +260,26 @@ row_matches() {
 }
 
 # ---------------------------------------------------------------- data
-# The maps, in the column order build_rows uses (F[0] .. F[23]).
+# The maps, in the column order build_rows uses (F[0] .. F[24]).
 MAPS=(FM_FIRST FM_LAST FM_ADDR FM_META)
 for h in I E; do for m in BYTES PKTS LOC SMAC DMAC TDATA RTXP RTXB LOSSP LOSSB; do MAPS+=("FM_${m}_$h"); done; done
+MAPS+=(FM_ENC)
+
+# FM_ENC: one 5-bit code per layer, the outermost highest (encap.bpfc).
+ENC_NAMES=(- vlan pppoe ppp mpls pw gre vxlan geneve ipip sit ip6tnl l2tp gtpu udp eth erspan)
+declare -A ENC_STR=([0]=)
+# encap_str CODES: the layers, outermost first, joined with / (cached).
+encap_str() {
+  local v=$1 s= c
+  if [[ -z ${ENC_STR[$v]+set} ]]; then
+    while (( v )); do
+      (( c = v & 31, v >>= 5, 1 ))
+      s=${ENC_NAMES[c]:-enc$c}${s:+/$s}
+    done
+    ENC_STR[$1]=$s
+  fi
+  REPLY=${ENC_STR[$1]}
+}
 ZEROS20=(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
 
 # bash reads a pipe one byte at a time, so the map dump goes through a file when one
@@ -348,7 +371,7 @@ build_rows() {
   local src dst src_num dst_num pnum proto tos dscp dname ictype sport dport first
   local bi bo bt pi po pt bps_in bps_out bps_total pps_in pps_out sample
   local iif iifn iinn eif eifn einn ismac idmac ietype ivlan esmac edmac eetype evlan vlan
-  local rtx_all loss_all rtx100 loss100 fb rb fhook rhook
+  local rtx_all loss_all rtx100 loss100 fb rb fhook rhook encs
   local fD fRp fRb fLp fLb rD rRp rRb rLp rLb fR fL rR rL fRn fLn rRn rLn fden rden
   local -a cv pv dv RV T P F G
   NROWS=0; STATE_LINES=(); ROWS=(); SK=()
@@ -395,6 +418,7 @@ build_rows() {
        bps_in = dv[0] < 1000000000000 ? dv[0] * 8000000 / us : dv[0] / us * 8000000,
        bps_out = dv[1] < 1000000000000 ? dv[1] * 8000000 / us : dv[1] / us * 8000000,
        bps_total = bps_in + bps_out, 1 ))
+    encap_str "${F[24]}"; encs=$REPLY
     printf -v src '%d.%d.%d.%d' $(( src_num >> 24 )) $(( (src_num >> 16) & 255 )) $(( (src_num >> 8) & 255 )) $(( src_num & 255 ))
     printf -v dst '%d.%d.%d.%d' $(( dst_num >> 24 )) $(( (dst_num >> 16) & 255 )) $(( (dst_num >> 8) & 255 )) $(( dst_num & 255 ))
     case $pnum in 1) proto=ICMP;; 6) proto=TCP;; 17) proto=UDP;; *) proto=$pnum;; esac
@@ -476,7 +500,7 @@ build_rows() {
             "$sport" "$dport" "$ictype" "$first" "$last" "$n"
             "$bi" "$bo" "$bt" "$pi" "$po" "$pt" "$bps_in" "$bps_out" "$bps_total" "$pps_in" "$pps_out" "$sample"
             "$iifn" "$iif" "$iinn" "$eifn" "$eif" "$einn"
-            "$ismac" "$idmac" "$ietype" "$ivlan" "$esmac" "$edmac" "$eetype" "$evlan")
+            "$ismac" "$idmac" "$ietype" "$ivlan" "$esmac" "$edmac" "$eetype" "$evlan" "$QS$encs$QS")
         if (( pnum == 6 )); then RV+=("${T[@]}"); else RV+=("${NA_TAIL[@]}"); fi
         if [[ $FORMAT == json ]]; then printf -v r "$JFMT" "${RV[@]}"
         else IFS=,; r="${RV[*]}"; IFS=$' \t\n'; fi;;
@@ -503,7 +527,7 @@ table_row() {
   (( ietype )) && iv=$ivlan || iv=-
   (( eetype )) && ev=$evlan || ev=-
   [[ $iv == "$ev" ]] && c+=("$iv") || c+=("$iv/$ev")
-  c+=("${iifn:--}" "${eifn:--}" "${n%??}s")
+  c+=("${encs:--}" "${iifn:--}" "${eifn:--}" "${n%??}s")
   if (( SHOW_L2 )); then
     for x in i e; do
       iv=${x}etype; ev=${x}vlan
@@ -553,7 +577,7 @@ out_csv() {
   for i in ${ORDER[@]+"${ORDER[@]}"}; do printf '%s\n' "${ROWS[i]}"; done
 }
 # Table columns; track_widths (made here) keeps TW, the widest cell of each.
-TABLE_HDR=(SRC DST P SPORT DPORT/TYPE DSCP VLAN INGRESS EGRESS AGE)
+TABLE_HDR=(SRC DST P SPORT DPORT/TYPE DSCP VLAN ENCAP INGRESS EGRESS AGE)
 (( SHOW_L2 )) && TABLE_HDR+=(IN-L2 OUT-L2)
 TABLE_HDR+=(IN-BPS OUT-BPS RTX% LOSS%)
 (( SHOW_TCP )) && TABLE_HDR+=(RTX:F/R RTX%:F/R LOSS:F/R LOSS%:F/R)

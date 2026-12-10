@@ -285,7 +285,7 @@ static int literal_fits(const char *s, uint64_t v, int size) {
 }
 
 /* --- Map Tracking (Symbol Table) --- */
-#define MAX_MAPS 16
+#define MAX_MAPS 64
 char verifier_log_buf[BPF_LOG_BUF_SIZE];
 struct { char name[32]; int fd; int is_buf; int is_array; int percpu; int is_lpm; int is_rb; uint32_t entries; uint32_t vsize; } maps[MAX_MAPS];
 int num_maps = 0;

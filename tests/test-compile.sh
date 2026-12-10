@@ -669,6 +669,10 @@ check CC-hash-map-same       eval '! hm "hash-map HM 16; set map HM 1 5" | grep 
 check CC-hash-map-undeclared eval 'hm "set map HM 2 6" | grep -q Compiled && ! hm "hash-map HM 16; get map HM 2 V" | grep -q Warning'
 check CC-hash-map-after-use  eval 'hm "set map HM2 1 1; hash-map HM2 32" | grep -q "must come before"'
 check CC-hash-map-range      eval 'hm "hash-map HM3 0" | grep -q "needs 1-16777216 entries"'
+# A program may use as many maps as the kernel allows (64; was 16)
+P64=$(for i in $(seq 1 64); do printf 'set map MX%d 1 1; ' "$i"; done)
+check CC-maps-64             eval 'hm "$P64" | grep -q Compiled'
+check CC-maps-65             eval 'hm "$P64 set map MX65 1 1" | grep -q "too many maps in one program (limit 64)"'
 check CC-hash-map-array      eval 'hm "array-map HA 4; set map HA 1 1" >/dev/null && hm "hash-map HA 4; set map HA 1 1" | grep -q "pinned as another kind of map"'
 
 # Pinned maps of another kind or size are replaced; maps of other value

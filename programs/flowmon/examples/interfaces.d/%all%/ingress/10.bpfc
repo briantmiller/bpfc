@@ -1,10 +1,18 @@
 # BPFC IPv4 flow monitor, TC ingress and egress (egress/10.bpfc includes this
 # file). Read with bpfc-flows(8).
 #
-# One flow is keyed by the symmetric flow key, the TOS byte and, for ICMP, the
-# ICMP type. Maps shared by both hooks: FM_FIRST, FM_LAST, FM_ADDR, FM_META.
-# Per hook ($H = I on ingress, E on egress) there are 12 more, so a program
-# uses exactly 16 maps, BPFC's per-program limit.
+# Encapsulation: the flow is the innermost IPv4 header behind VLAN tags, PPPoE
+# (RFC 5578 in-band credits included), PPP, MPLS and pseudowires, GRE, VXLAN,
+# Geneve, IP-in-IP, L2TP, GTP-U, ... (encap.bpfc, in /etc/bpfc/include, lists
+# them all), and the stack of layers in front of it is part of the flow: the
+# same inner flow plain and inside GRE is two flows. FM_ENC holds the stack
+# (bpfc-flows' ENCAP column). -s FM_DECAP=0 looks at the outer header only,
+# as before; -s ENCAP_DEPTH=n walks at most n headers (default 8).
+#
+# One flow is keyed by a hash of the symmetric 5-tuple, the TOS byte, for ICMP
+# the ICMP type, and the encapsulation. Maps shared by both hooks: FM_FIRST,
+# FM_LAST, FM_ADDR, FM_META, FM_ENC. Per hook ($H = I on ingress, E on egress)
+# there are 12 more, so a program uses 17 maps.
 #
 # TCP tracking: for every TCP segment with payload, per direction of the flow
 # and per interface (so a packet seen at ingress on eth0 and again at egress on
@@ -21,10 +29,14 @@
 # first packet seen (FM_ADDR's source).
 
 name flowmon $HOOK: IPv4 flow and TCP loss monitor;
+include encap.bpfc;
 
 # A hole filled within this many milliseconds is reordering, not loss
 # (-s FM_REORDER_MS=n; the clock ticks every 1.048576 ms).
 const FM_REORDER_MS 10;
+
+# 1: the flow is the innermost IPv4 header; 0: the outer one (no decapsulation).
+const FM_DECAP 1;
 
 when $HOOK == egress;
   const H E;
@@ -40,6 +52,7 @@ hash-map FM_FIRST $FM_FLOWS;
 hash-map FM_LAST $FM_FLOWS;
 hash-map FM_ADDR $FM_FLOWS;
 hash-map FM_META $FM_FLOWS;
+hash-map FM_ENC $FM_FLOWS;
 hash-map FM_BYTES_$H $FM_FLOWS;
 hash-map FM_PKTS_$H $FM_FLOWS;
 hash-map FM_LOC_$H $FM_FLOWS;
@@ -58,47 +71,77 @@ define MOV D S;
   calc xor $D %$D; calc or $D %$S;
 end-define;
 
-match ip;
-  decl KEY 8; get flow-key KEY symmetric;
-  decl TOS 1; get ip-tos TOS;
-  decl TMP 8; calc or TMP %TOS; calc lsh TMP 48; calc xor KEY %TMP;
+# IPO: frame offset of the flow's IPv4 header (65535: none); ENC: the layers
+# in front of it (encap.bpfc).
+decl IPO 4; decl ENC 8;
+when $FM_DECAP == 0;
+  set val IPO 65535;
+  match ip; set val IPO $L3OFF; end-match;
+otherwise;
+  encap-ip4 IPO ENC;
+end-when;
 
-  decl ICTYPE 1;
-  match icmp;
-    decl L4OFF 2; get l4-off L4OFF; get bytes %L4OFF 1 ICTYPE; free L4OFF;
-    calc xor TMP %TMP; calc or TMP %ICTYPE; calc lsh TMP 40; calc xor KEY %TMP;
-  end-match;
+if IPO ne 65535;
+  # The IPv4 header, read at IPO (X: the offset of a field).
+  decl X 4;
+  decl IHL 4; get bytes %IPO 1 IHL; calc and IHL 15; calc lsh IHL 2;
+  decl L4O 4; set val L4O %IPO; calc add L4O %IHL;
+  decl TOS 1; set val X %IPO; calc add X 1; get bytes %X 1 TOS;
+  decl FRAG 2; set val X %IPO; calc add X 6; get bytes %X 2 FRAG; calc and FRAG 0x3fff;
+  decl PROTO 1; set val X %IPO; calc add X 9; get bytes %X 1 PROTO;
+  decl SIP 4; set val X %IPO; calc add X 12; get bytes %X 4 SIP;
+  decl DIP 4; set val X %IPO; calc add X 16; get bytes %X 4 DIP;
 
+  # Ports (TCP, UDP, SCTP) and the ICMP type; 0 in fragments, as flow-key.
+  decl SP 2; decl DP 2; decl ICTYPE 1; decl TCP 1;
+  if FRAG eq 0;
+    decl PP 4;
+    if PROTO eq 6; get bytes %L4O 4 PP; set val TCP 1; end-if;
+    if PROTO eq 17; get bytes %L4O 4 PP; end-if;
+    if PROTO eq 132; get bytes %L4O 4 PP; end-if;
+    set val SP %PP[0:2]; set val DP %PP[2:4];
+    free PP;
+    if PROTO eq 1; get bytes %L4O 1 ICTYPE; end-if;
+  end-if;
+
+  # KEY: one for both directions (the lower address and port first), with the
+  # TOS byte, the ICMP type and the encapsulation.
+  decl KEY 8;
+  decl KA 4; decl KB 4; decl KPA 2; decl KPB 2; decl SW 1;
+  if SIP gt %DIP; set val SW 1; end-if;
+  if SIP eq %DIP; if SP gt %DP; set val SW 1; end-if; end-if;
+  if SW eq 1;
+    set val KA %DIP; set val KB %SIP; set val KPA %DP; set val KPB %SP;
+  else;
+    set val KA %SIP; set val KB %DIP; set val KPA %SP; set val KPB %DP;
+  end-if;
+  hash KEY 64 %KA %KB %PROTO %KPA %KPB %TOS %ICTYPE %ENC;
+  free KA; free KB; free KPA; free KPB; free SW;
+
+  decl TMP 8;
   decl NOW 8; get time NOW;
   decl LEN 4; get len LEN;
   decl IFIDX 4; get skb-ifindex IFIDX;
-  decl SIP 4; get ip-src SIP;
 
   # Preserve first-observed L3/L4 source/destination orientation and metadata.
   decl OLD 8; get map FM_FIRST %KEY OLD;
   if OLD eq 0;
     set map FM_FIRST %KEY %NOW;
     # FM_ADDR: source address in bits 63:32, destination in bits 31:0.
-    decl ADDR 8; calc or ADDR %SIP; calc lsh ADDR 32;
-    decl DIP 4; get ip-dst DIP; calc or ADDR %DIP; free DIP;
+    decl ADDR 8; calc or ADDR %SIP; calc lsh ADDR 32; calc or ADDR %DIP;
     set map FM_ADDR %KEY %ADDR; free ADDR;
 
     # FM_META: proto[7:0], TOS[15:8], ICMP type[23:16], source port[39:24], destination port[55:40].
     decl META 8;
-    decl PROTO 1; get ip-proto PROTO; calc or META %PROTO; free PROTO;
+    calc or META %PROTO;
     calc xor TMP %TMP; calc or TMP %TOS; calc lsh TMP 8; calc or META %TMP;
     calc xor TMP %TMP; calc or TMP %ICTYPE; calc lsh TMP 16; calc or META %TMP;
-    decl PORT 2;
-    match tcp;
-      get tcp-src PORT; calc xor TMP %TMP; calc or TMP %PORT; calc lsh TMP 24; calc or META %TMP;
-      get tcp-dst PORT; calc xor TMP %TMP; calc or TMP %PORT; calc lsh TMP 40; calc or META %TMP;
-    end-match;
-    match udp;
-      get udp-src PORT; calc xor TMP %TMP; calc or TMP %PORT; calc lsh TMP 24; calc or META %TMP;
-      get udp-dst PORT; calc xor TMP %TMP; calc or TMP %PORT; calc lsh TMP 40; calc or META %TMP;
-    end-match;
-    free PORT;
+    calc xor TMP %TMP; calc or TMP %SP; calc lsh TMP 24; calc or META %TMP;
+    calc xor TMP %TMP; calc or TMP %DP; calc lsh TMP 40; calc or META %TMP;
     set map FM_META %KEY %META; free META;
+
+    # FM_ENC: the layer codes (encap.bpfc), the outermost highest.
+    set map FM_ENC %KEY %ENC;
   end-if;
   free OLD;
 
@@ -111,6 +154,7 @@ match ip;
   calc xor TMP %TMP; calc or TMP %IFIDX; calc lsh TMP 32; calc or TMP %INIDX; set map FM_LOC_$H %KEY %TMP;
   free INIDX;
 
+  # The outer frame's layer 2.
   # FM_SMAC: EtherType in bits 63:48, source MAC in 47:0.
   # FM_DMAC: VLAN ID in bits 59:48, destination MAC in 47:0.
   when $L3OFF == 14;
@@ -124,8 +168,13 @@ match ip;
     set map FM_SMAC_$H %KEY 0; set map FM_DMAC_$H %KEY 0;
   end-when;
 
-  match tcp;
-    decl PLEN 2; get payload-len PLEN;
+  if TCP eq 1;
+    # Payload: IP total length - IP header - TCP header (BIG TCP's 0 gives 0).
+    decl PLEN 4; set val X %IPO; calc add X 2; get bytes %X 2 PLEN;
+    decl DOFF 4; set val X %L4O; calc add X 12; get bytes %X 1 DOFF; calc rsh DOFF 4; calc lsh DOFF 2;
+    calc add DOFF %IHL;
+    if PLEN gt %DOFF; calc sub PLEN %DOFF; else; set val PLEN 0; end-if;
+    free DOFF;
     if PLEN gt 0;
       # Counter key CK: flow key, bit 63 = reverse direction.
       decl CK 8; get map FM_ADDR %KEY CK; calc rsh CK 32;
@@ -134,11 +183,12 @@ match ip;
       MOV CK KEY; calc xor CK %DIR; free DIR;
       calc-map add FM_TDATA_$H %CK %PLEN;
 
-      # State key TK: directional flow key and the interface.
-      decl TK 8; get flow-key TK;
+      # State key TK: directional flow key (encapsulation included) and the
+      # interface.
+      decl TK 8; hash TK 64 %SIP %DIP %PROTO %SP %DP %ENC;
       calc xor TMP %TMP; calc or TMP %IFIDX; calc lsh TMP 32; calc xor TK %TMP;
 
-      decl SEQ 8; decl S4 4; get tcp-seq S4; calc or SEQ %S4; free S4;
+      decl SEQ 8; decl S4 4; set val X %L4O; calc add X 4; get bytes %X 4 S4; calc or SEQ %S4; free S4;
       decl END 8; MOV END SEQ; calc add END %PLEN; calc lsh END 32; calc rsh END 32;
 
       # FM_TSEQ: hole end in bits 63:32, highest sequence seen in 31:0.
@@ -214,5 +264,5 @@ match ip;
       calc lsh HHI 32; calc or HHI %MAXE; set map FM_TSEQ_$H %TK %HHI;
       calc or HT 0x80000000; calc lsh HT 32; calc or HT %HLO; set map FM_THOLE_$H %TK %HT;
     end-if;
-  end-match;
-end-match;
+  end-if;
+end-if;
