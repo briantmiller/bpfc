@@ -50,6 +50,7 @@ override_dh_auto_install-indep:
 # adopted, not reinstalled.
 override_dh_installsystemd-arch:
 	dh_installsystemd -pbpfc --no-enable bpfcd.service
+	dh_installsystemd -pbpfc-flowmon --no-enable bpfc-flows-snapshot.service
 
 # Example programs are copied into /etc/bpfc as they are: keep them plain.
 override_dh_compress:

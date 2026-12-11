@@ -11,7 +11,7 @@ license="GPL-3.0-or-later"
 makedepends="linux-headers"
 # The compile suite (tests/run-tests.sh) is bash and uses coreutils.
 checkdepends="bash coreutils"
-install="$pkgname.pre-install $pkgname.post-upgrade $pkgname-programs.post-upgrade $pkgname-flowmon.post-upgrade"
+install="$pkgname.pre-install $pkgname.post-upgrade $pkgname-programs.post-upgrade $pkgname-flowmon.pre-install $pkgname-flowmon.post-upgrade"
 subpackages="
 	$pkgname-doc
 	$pkgname-openrc
@@ -22,6 +22,7 @@ subpackages="
 source="$pkgname-$pkgver.tar.gz
 	bpfcd.initd
 	bpfcd.confd
+	bpfc-flows-snapshot.initd
 	"
 
 _make_vars() {
@@ -77,4 +78,7 @@ flowmon() {
 	replaces="$pkgname-programs"
 	# shellcheck disable=SC2046
 	make -C "$builddir" install-flowmon DESTDIR="$subpkgdir" $(_make_vars)
+	# OpenRC: its own service script; the group comes from the pre-install.
+	rm -rf "$subpkgdir"/usr/lib/systemd "$subpkgdir"/usr/lib/sysusers.d
+	install -Dm755 "$srcdir"/bpfc-flows-snapshot.initd "$subpkgdir"/etc/init.d/bpfc-flows-snapshot
 }

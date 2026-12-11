@@ -123,6 +123,18 @@ any that fail or warn. A program that no longer compiles keeps running its
   `make install-flowmon`; the Makefile's `SEPARATE_PROGRAMS` gives a
   program a package of its own, and `programs/<name>/share/` goes to
   `/usr/share/bpfc/<name>/`.
+- Flows for users who aren't root: `bpfc-flows --snapshot DIR [--every
+  SEC] [--group NAME]` (root) writes the raw maps, interface names and
+  clock to DIR/snapshot, replaced in one step, readable by the group only
+  (0750/0640; a link, someone else's directory or one others can write to
+  is refused). `bpfc-flows-snapshot.service` (and `@<netns>`; OpenRC on
+  Alpine) runs it every 5 s into /run/bpfc-flows for the new `bpfc-view`
+  group. `--from PATH` reads one; a user who isn't root reads
+  /run/bpfc-flows by default, with the rates kept in their own state
+  (reading the same snapshot again keeps the previous rates; `-w` redraws
+  on a new one). The table shows the snapshot's age.
+- bpfc-flows warns when the flowmon program running is older than it (no
+  FM_RMETA map) instead of showing every flow as one-way.
 - flowmon's and encap.bpfc's settings are defaults (`when !defined`), so a
   const defined before the include sets them.
 - portscan-guard's examples moved from index 10 to 30: at 10 an

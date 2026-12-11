@@ -1,0 +1,5 @@
+#!/bin/sh
+# Members may read flowmon's flows from the bpfc-flows-snapshot service's
+# snapshots (not the bpfc group, which may change programs over REST).
+addgroup -S bpfc-view 2>/dev/null
+exit 0

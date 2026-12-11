@@ -275,4 +275,45 @@ check "flowmon-dns counters"                     eval 'flowstat() { "$BPFC" -m "
 $DNSSEND late; sleep 0.1
 check "flowmon-dns most recent answer wins"      eval 'flows --json > "$T/dns.json"; isname 10.81.0.1 dst_name new.example.com'
 
+# Snapshots for users who aren't root: root writes them (--snapshot), others
+# read them (--from, or by default from BPFC_FLOWS_SNAPSHOTS). The reader runs
+# as nobody (65534); the snapshot group is nogroup (65534).
+chmod 0711 "$T"
+SN=$T/snap
+NOBODY() { setpriv --reuid=65534 --regid=65534 --clear-groups env -i PATH="$PATH" XDG_RUNTIME_DIR="$T/nobody-run" BPFC_FLOWS_SNAPSHOTS="$SN" "$@"; }
+OTHER() { setpriv --reuid=4242 --regid=4242 --clear-groups env -i PATH="$PATH" XDG_RUNTIME_DIR="$T/other-run" BPFC_FLOWS_SNAPSHOTS="$SN" "$@"; }
+mkdir -p "$T/nobody-run" "$T/other-run"; chown 65534:65534 "$T/nobody-run"; chown 4242:4242 "$T/other-run"
+check "snapshot: root writes one"                eval 'flows --snapshot "$SN" --group nogroup && test -f "$SN/snapshot"'
+check "snapshot: directory 0750, file 0640, group nogroup" eval '[ "$(stat -c "%a %G" "$SN")" = "750 nogroup" ] && [ "$(stat -c "%a %G" "$SN/snapshot")" = "640 nogroup" ] && [ -z "$(ls -A "$SN" | grep -v "^snapshot$")" ]'
+check "snapshot: --from gives the flows the maps give" eval 'flows --json > "$T/live.json" && flows --from "$SN" --json --state "$T/state-from" > "$T/from.json" &&
+	python3 -c "import json,sys
+a={r[\"flow_key\"]:(r[\"bytes_total\"],r[\"packets_total\"],r[\"encap\"],r[\"dst_name\"],r[\"ingress_interface\"]) for r in json.load(open(sys.argv[1]))}
+b={r[\"flow_key\"]:(r[\"bytes_total\"],r[\"packets_total\"],r[\"encap\"],r[\"dst_name\"],r[\"ingress_interface\"]) for r in json.load(open(sys.argv[2]))}
+sys.exit(not (a == b and len(a) > 20))" "$T/live.json" "$T/from.json"'
+check "snapshot: a user in the group reads it"   eval 'NOBODY bash "$FLOWS" --from "$SN" --active 0 --json > "$T/nobody.json" && grep -q "\"encap\": \"vlan/pppoe/gre/mpls\"" "$T/nobody.json"'
+check "snapshot: ... by default, without --from" eval 'NOBODY bash "$FLOWS" --active 0 --dns --filter address=10.80.0.1 | grep -q "www.cdn-test.org"'
+check "snapshot: ... with its own state"         eval 'test -f "$T/nobody-run/bpfc-flows/state.prev" && [ "$(stat -c %U "$T/nobody-run/bpfc-flows/state.prev")" = nobody ]'
+check "snapshot: a user outside the group cannot" eval '! OTHER bash "$FLOWS" --from "$SN" >"$T/o.log" 2>&1 && grep -q "cannot read the snapshot" "$T/o.log"'
+check "snapshot: without one, a user is told how" eval 'OTHER env BPFC_FLOWS_SNAPSHOTS=/nonexistent bash "$FLOWS" --active 0 2>&1 >/dev/null | grep -q "read root.s snapshot (bpfc-flows-snapshot.service and the bpfc-view group; --from)"'
+python3 - "$TOP/tests" <<'PY'
+import sys, importlib.util, io, contextlib, socket
+spec = importlib.util.spec_from_file_location('es', sys.argv[1] + '/flowmon-encap-send.py')
+es = importlib.util.module_from_spec(spec); sys.argv = ['x', 'list']
+with contextlib.redirect_stdout(io.StringIO()): spec.loader.exec_module(es)
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW); s.bind(('lo', 0))
+for i in range(5): s.send(es.eth(0x0800, es.tcp_seg('10.96.0.1', 7000, '10.96.0.2', 80, 1 + 1000 * i, 1000)))
+PY
+sleep 1.1
+check "snapshot: rates between two snapshots"    eval 'flows --snapshot "$SN" --group nogroup && NOBODY bash "$FLOWS" --active 0 --filter address=10.96.0.1 > "$T/r1" && grep -q "rate-sample: [0-9.]*s" "$T/r1" && grep -q "snapshot: [0-9]*s old" "$T/r1"'
+check "snapshot: the same one read again keeps its rates" eval 'NOBODY bash "$FLOWS" --active 0 --filter address=10.96.0.1 > "$T/r2" && grep -q "rate-sample: [0-9.]*s" "$T/r2" && [ "$(grep 10.96 "$T/r1")" = "$(grep 10.96 "$T/r2")" ]'
+check "snapshot: --every keeps writing"          eval 'flows --snapshot "$SN" --group nogroup --every 0.2 & p=$!; t0=$(sed -n "s/^now //p" "$SN/snapshot"); sleep 1; t1=$(sed -n "s/^now //p" "$SN/snapshot"); kill $p; wait $p 2>/dev/null; [ "$t1" -gt "$t0" ] && [ -z "$(ls -A "$SN" | grep -v "^snapshot$")" ]'
+mkdir -p "$T/snap-other" "$T/snap-open"; chown 4242 "$T/snap-other"; chmod 0777 "$T/snap-open"; ln -s "$SN" "$T/snap-link"
+check "snapshot: refuses a directory of another user, writable by others, or a link" eval '! flows --snapshot "$T/snap-other" 2>/dev/null && ! flows --snapshot "$T/snap-open" 2>/dev/null && ! flows --snapshot "$T/snap-link" 2>/dev/null && ! test -e "$T/snap-other/snapshot"'
+check "snapshot: a group that does not exist leaves it root-only" eval 'flows --snapshot "$T/snap-g" --group no-such-group 2>&1 | grep -q "only root can read" && [ "$(stat -c "%a %G" "$T/snap-g/snapshot")" = "640 root" ]'
+check "snapshot: bad ones are refused"           eval 'printf "x\n" > "$T/bad1"; head -n 3 "$SN/snapshot" > "$T/bad2"; ! flows --from "$T/bad1" >"$T/b.log" 2>&1 && grep -q "not a bpfc-flows snapshot" "$T/b.log" &&
+	! flows --from "$T/bad2" >"$T/b.log" 2>&1 && grep -q "incomplete" "$T/b.log" && ! flows --snapshot "$SN" --from "$SN" >/dev/null 2>&1 && ! flows --every 5 >/dev/null 2>&1'
+# Last, as it unpins a map: a flowmon program older than bpfc-flows is reported.
+rm -f "$T/bpf/FM_RMETA"
+check "an older flowmon program is reported"     eval 'flows 2>&1 >/dev/null | grep -q "flowmon program running is older" && flows --snapshot "$SN" --group nogroup && NOBODY bash "$FLOWS" --active 0 2>&1 >/dev/null | grep -q "flowmon program running is older"'
+
 tests_exit

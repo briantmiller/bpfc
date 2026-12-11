@@ -533,6 +533,16 @@ bpfc-flows --dns-details --filter name=example.com
 
 **DNS names (flowmon-dns).** flowmon-dns, at index 20, reads DNS on port 53 (UDP and TCP, inside any encapsulation flowmon knows) and records, for each A record's address, the name that was asked for and the canonical name at the end of the CNAME chain. A response counts only when the host saw its query (same ID, client address and port, server) within 5 s; `--set DNS_MATCH=0` drops that check for a tap that sees one direction. The most recent answer for an address wins. `bpfc-flows --dns` shows the name asked for in SRC and DST (the address where there is none), `--dns-details` adds the canonical name in parentheses, and `--json`/`--csv` always carry `src_name`, `dst_name`, `src_cname` and `dst_cname`. `bpfc-flowmon-setup install --no-dns` runs flowmon without it. Settings (`--set NAME=VALUE`): `DNS_ENTRIES` (responses kept, default 8192, 512 bytes each), `DNS_HOSTS` (addresses, 16384), `DNS_WAIT_MS` (5000), `DNS_ANSWERS` (answer records read per response, 8). The program's comments describe its maps and limits.
 
+**Users who aren't root.** Reading the maps takes root, and giving users bpf() access, the bpfc group (REST, which can change programs) or sudo on bpfc-flows would give them much more than a view. Instead, root takes snapshots and users read those:
+
+```bash
+systemctl enable --now bpfc-flows-snapshot    # /run/bpfc-flows/snapshot, every 5 s (bpfc-flows-snapshot@<netns> per namespace)
+usermod -aG bpfc-view alice                   # alice may read it (the package creates the group)
+bpfc-flows --dns --filter address=10.1.0.0/16 # as alice: the same output, from the snapshot
+```
+
+The service runs `bpfc-flows --snapshot /run/bpfc-flows --every 5`. It writes the raw map dump, the interface names and the clock to a file that replaces the previous one in one step, in a directory only root and the `bpfc-view` group can read (0750, the file 0640). It refuses a directory that is a link, belongs to someone else or that others can write to. A user who isn't root reads it by default (`--from` names another), and keeps the previous sample in their own state (`$XDG_RUNTIME_DIR/bpfc-flows/`), so rates work. Reading the same snapshot twice keeps the rates of the one before, and `-w` redraws only when a new snapshot arrives. The table shows how old the snapshot is. The data is as fresh as the interval, and it shows who talks to whom, so keep the group small. bpfc-flows also warns when the flowmon program running is older than it (reload it with `bpfc-flowmon-setup install` or `bpfcctl reload`).
+
 `bpfc-flows --help` lists the sort keys and filters. The [bpfcctl](#bpfcctl) output above shows flowmon installed from `%all%`.
 
 ### Port-scan guard (portscan-guard)

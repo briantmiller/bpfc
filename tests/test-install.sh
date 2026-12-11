@@ -97,8 +97,24 @@ check "installed bpfc-flowmon-setup uses the installed programs" grep -q '^DATA=
 make -s install-flowmon DESTDIR="$T/fm" FLOWMON_FILELIST="$T/fm.files" PROGRAMS_FILELIST="$T/fm-other.files" >/dev/null 2>&1
 check "install-flowmon: flowmon only, and its file list" eval \
 	'test -x "$T/fm/usr/sbin/bpfc-flows" && ! test -e "$T/fm/usr/sbin/bpfc-dedup" &&
-	 [ "$(sort "$T/fm.files" | tr "\n" " ")" = "%config(noreplace) /etc/bpfc/include/encap.bpfc /usr/sbin/bpfc-flowmon-setup /usr/sbin/bpfc-flows /usr/share/bpfc/flowmon/ " ] &&
+	 [ "$(sort "$T/fm.files" | tr "\n" " ")" = "%config(noreplace) /etc/bpfc/include/encap.bpfc /usr/lib/systemd/system/bpfc-flows-snapshot.service /usr/lib/systemd/system/bpfc-flows-snapshot@.service /usr/lib/sysusers.d/bpfc-flowmon.conf /usr/sbin/bpfc-flowmon-setup /usr/sbin/bpfc-flows /usr/share/bpfc/flowmon/ " ] &&
 	 ! test -s "$T/fm-other.files"'
+check "bpfc-flowmon: snapshot units and the bpfc-view group" eval \
+	'test -f "$T/fm/usr/lib/systemd/system/bpfc-flows-snapshot.service" && test -f "$T/fm/usr/lib/systemd/system/bpfc-flows-snapshot@.service" &&
+	 grep -q "^ExecStart=/usr/sbin/bpfc-flows --snapshot /run/bpfc-flows --every 5$" "$T/fm/usr/lib/systemd/system/bpfc-flows-snapshot.service" &&
+	 grep -q "^ExecStart=/usr/sbin/bpfc-flows -n %i --snapshot /run/bpfc-flows/netns/%i --every 5$" "$T/fm/usr/lib/systemd/system/bpfc-flows-snapshot@.service" &&
+	 grep -q "^g bpfc-view " "$T/fm/usr/lib/sysusers.d/bpfc-flowmon.conf"'
+if command -v systemd-analyze >/dev/null 2>&1; then
+	check "snapshot units pass systemd-analyze verify" eval '[ -z "$(cd "$T/fm/usr/lib/systemd/system" && systemd-analyze verify ./bpfc-flows-snapshot.service ./bpfc-flows-snapshot@.service 2>&1 | grep -v "/usr/sbin/bpfc-flows is not executable")" ]'
+fi
+check "the bpfc-view group is made in every format" eval \
+	'sed -n "/^%pre flowmon/,/^%post flowmon/p" dist/bpfc.spec.in | grep -q "groupadd -r bpfc-view" &&
+	 grep -q "groupadd --system bpfc-view" debian/bpfc-flowmon.postinst && grep -q "addgroup -S bpfc-view" dist/alpine/bpfc-flowmon.pre-install &&
+	 grep -q "\$pkgname-flowmon.pre-install" dist/alpine/APKBUILD.in && grep -q "dist/alpine/bpfc-flowmon.pre-install" Makefile'
+check "the snapshot service in every format with a service manager" eval \
+	'grep -q "systemd_post bpfc-flows-snapshot.service" dist/bpfc.spec.in && grep -q "dh_installsystemd -pbpfc-flowmon --no-enable bpfc-flows-snapshot.service" debian/rules &&
+	 grep -q "bpfc-flows-snapshot.initd" dist/alpine/APKBUILD.in && grep -q "sha512sum.*bpfc-flows-snapshot.initd" Makefile &&
+	 sed -n "/^define Package\/bpfc-flowmon\/install/,/^endef/p" dist/openwrt/bpfc/Makefile | grep -q "rm -rf .*usr/lib/systemd"'
 make -s install-flowmon DESTDIR="$T/fm-alt" DATADIR=/opt/bpfc/share >/dev/null 2>&1
 check "install-flowmon: setup told where DATADIR put the programs" eval \
 	'grep -q "^DATA=/opt/bpfc/share/bpfc/flowmon/$" "$T/fm-alt/usr/sbin/bpfc-flowmon-setup" && test -f "$T/fm-alt/opt/bpfc/share/bpfc/flowmon/flowmon.bpfc"'
@@ -247,6 +263,7 @@ else
 		check "bpfc-programs has nothing of flowmon" eval '! grep -q flowmon "$T/files" && ! grep -qx /etc/bpfc/include/encap.bpfc "$T/files"'
 		check "bpfc-flowmon requires bpfc of the same build, conflicts with an older bpfc-programs" eval \
 			'rpm -qRp "$fmf" 2>/dev/null | grep -qx "bpfc = $(rpm -qp --qf "%{VERSION}-%{RELEASE}" "$rpmf")" && rpm -qp --conflicts "$fmf" 2>/dev/null | grep -q "^bpfc-programs < "'
+		check "bpfc-flowmon has the snapshot units and group" eval 'grep -qx /usr/lib/systemd/system/bpfc-flows-snapshot.service "$T/fm-rpm" && grep -qx /usr/lib/sysusers.d/bpfc-flowmon.conf "$T/fm-rpm"'
 		check "bpfc-programs recommends bpfc-flowmon" eval 'rpm -qp --recommends "$srpmf" 2>/dev/null | grep -q "^bpfc-flowmon = "'
 	else
 		test_fail "make rpm"; tail -20 "$T/rpm.log" | sed 's/^/    /'

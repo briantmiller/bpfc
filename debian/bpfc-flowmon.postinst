@@ -1,6 +1,12 @@
 #!/bin/sh
 set -e
 
+# Members may read flowmon's flows from bpfc-flows-snapshot.service's
+# snapshots (not the bpfc group, which may change programs over REST).
+if [ "$1" = configure ] && ! getent group bpfc-view >/dev/null; then
+    groupadd --system bpfc-view
+fi
+
 #DEBHELPER#
 
 # Upgrade: bpfcctl check has bpfcd compile every program, flowmon's with its

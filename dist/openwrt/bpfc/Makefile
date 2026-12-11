@@ -169,6 +169,9 @@ endef
 
 define Package/bpfc-flowmon/install
 	$(MAKE) -C $(PKG_BUILD_DIR) install-flowmon DESTDIR=$(1) $(BPFC_MAKE_VARS)
+	# procd, not systemd; and usually root is the only user: no snapshot
+	# service or group (bpfc-flows --snapshot still works by hand).
+	rm -rf $(1)/usr/lib/systemd $(1)/usr/lib/sysusers.d
 endef
 
 $(eval $(call BuildPackage,bpfc))

@@ -103,6 +103,7 @@ What goes where (with the defaults):
 | `/var/lib/bpfc/interfaces.d/` | programs written through the REST API |
 | `/usr/lib/systemd/system/bpfcd.service`, `bpfcd-netns@.service` | systemd units |
 | `/usr/lib/sysusers.d/bpfc.conf` | the `bpfc` group (REST socket access) |
+| `/usr/lib/sysusers.d/bpfc-flowmon.conf` | the `bpfc-view` group (reads flowmon's snapshots; bpfc-flowmon) |
 | `/usr/share/man/man8/`, `man5/` | `bpfc(8)`, `bpfcd(8)`, `bpfcctl(8)`, `bpfc.conf(5)` |
 | `/usr/share/doc/bpfc/` | README, guides and `examples/` (`xdp`, `tc`, `flow`, `acl`, `interfaces.d`) |
 
@@ -113,6 +114,8 @@ What goes where (with the defaults):
 | executable files | `/usr/sbin/` |
 | `profiles/*.profile` | `/usr/share/bpfc/<name>/profiles/`, with `/etc/bpfc/<name>/profiles.d/` created for local profiles |
 | `share/*` | `/usr/share/bpfc/<name>/` (programs that files in `/etc/bpfc` include, as flowmon's) |
+| `systemd/*` | `/usr/lib/systemd/system/` (units) |
+| `sysusers.d/*.conf` | `/usr/lib/sysusers.d/` (groups) |
 | `*.md` | `/usr/share/doc/bpfc-programs/<name>/` |
 | `examples/` | `/usr/share/doc/bpfc-programs/<name>/examples/` |
 | `include/*.bpfc` | `/etc/bpfc/include/` (configuration files) |
@@ -134,7 +137,7 @@ make rpm RELEASE=8                            # another release number
 | `bpfc` | bpfc, bpfcd, bpfcctl, the ACL frontend, the systemd units, man pages, docs and examples | |
 | `bpfc-container` | `bpfcd-entrypoint`, to run bpfcd as a container's PID 1 without systemd | `bpfc` of the same build |
 | `bpfc-programs` | the included programs: dataplane, ECMP, linkcap, dedup, portscan-guard, with their status tools, profiles, include files, design notes and examples; recommends `bpfc-flowmon` | `bpfc` of the same build, `bash`, `gawk`, coreutils |
-| `bpfc-flowmon` | flow monitoring, architecture-specific: flowmon and flowmon-dns in `/usr/share/bpfc/flowmon/`, `encap.bpfc`, `bpfc-flowmon-setup` and `bpfc-flows` | `bpfc` of the same build, `bash`, coreutils |
+| `bpfc-flowmon` | flow monitoring, architecture-specific: flowmon and flowmon-dns in `/usr/share/bpfc/flowmon/`, `encap.bpfc`, `bpfc-flowmon-setup`, `bpfc-flows`, and `bpfc-flows-snapshot.service` (and `@<netns>`) with the `bpfc-view` group, for users who aren't root | `bpfc` of the same build, `bash`, coreutils |
 
 ```bash
 dnf install ./rpmbuild/RPMS/*/bpfc-[0-9]*.rpm ./rpmbuild/RPMS/*/bpfc-programs-*.rpm ./rpmbuild/RPMS/*/bpfc-flowmon-*.rpm
@@ -186,7 +189,7 @@ On Alpine itself, `make apk` runs `abuild`. That needs `apk add alpine-sdk linux
 | `bpfc-doc` | man pages, guides and examples (installed automatically with `docs`) |
 | `bpfc-container` | `bpfcd-entrypoint`, to run bpfcd as a container's PID 1 |
 | `bpfc-programs` | the included programs, their examples and profiles; depends on bash, gawk and coreutils |
-| `bpfc-flowmon` | flow monitoring (architecture-specific); depends on bash and coreutils |
+| `bpfc-flowmon` | flow monitoring (architecture-specific), with an OpenRC `bpfc-flows-snapshot` service and the `bpfc-view` group; depends on bash and coreutils |
 
 ```bash
 apk add --allow-untrusted ./apkbuild/packages/*/x86_64/bpfc-0*.apk \
@@ -229,7 +232,7 @@ make package/bpfc/compile V=s                                      # packages in
 | :--- | :--- |
 | `bpfc` | bpfc, bpfcd, bpfcctl, the ACL frontend, `/etc/bpfc`, a procd service `/etc/init.d/bpfcd`; depends on `kmod-sched-core` (clsact) and `kmod-sched-bpf` (cls_bpf) |
 | `bpfc-programs` | the included programs; depends on bash and gawk, which are large for a small router |
-| `bpfc-flowmon` | flow monitoring; `bpfc-flows` depends on bash (`bpfc-flowmon-setup` runs with the router's own shell) |
+| `bpfc-flowmon` | flow monitoring; `bpfc-flows` depends on bash (`bpfc-flowmon-setup` runs with the router's own shell); no snapshot service or `bpfc-view` group, as root is usually the only user |
 
 There's no `bpfc-container` package for OpenWrt.
 

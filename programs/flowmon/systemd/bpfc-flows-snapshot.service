@@ -1,0 +1,24 @@
+[Unit]
+Description=bpfc-flows snapshots of flowmon's maps, for users who aren't root
+# Members of the bpfc-view group run bpfc-flows as themselves: it reads
+# /run/bpfc-flows/snapshot, which this service replaces every 5 seconds
+# (systemctl edit to change --every). They get no access to the maps or bpf().
+After=bpfcd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/bpfc-flows --snapshot /run/bpfc-flows --every 5
+# No snapshot left behind to look current once the service is stopped.
+ExecStopPost=/bin/rm -f /run/bpfc-flows/snapshot
+Restart=on-failure
+RestartSec=5s
+
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+# CAP_CHOWN: giving the snapshot to the bpfc-view group.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_BPF CAP_CHOWN
+
+[Install]
+WantedBy=multi-user.target

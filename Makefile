@@ -127,6 +127,8 @@ install-container:
 #                                           is created for local profiles
 #   programs/<name>/share/*              -> DATADIR/bpfc/<name>/ (programs
 #                                           that installed files include)
+#   programs/<name>/systemd/*            -> UNITDIR (systemd units)
+#   programs/<name>/sysusers.d/*.conf    -> SYSUSERSDIR (groups it uses)
 #   programs/<name>/*.md                 -> PROGRAMS_DOCDIR/<name>/
 #   programs/<name>/examples/            -> PROGRAMS_DOCDIR/<name>/examples/
 #   programs/<name>/include/*.bpfc       -> SYSCONFDIR/bpfc/include/ (bpfc's
@@ -185,6 +187,16 @@ install-programs:
 		if [ -d "$(DESTDIR)$(DATADIR)/bpfc/$$name" ] && [ -n "$$list" ]; then \
 			echo "$(DATADIR)/bpfc/$$name/" >> "$$list"; \
 		fi; \
+		for f in "$$dir"/systemd/*; do \
+			[ -f "$$f" ] || continue; \
+			install -D -m 0644 "$$f" "$(DESTDIR)$(UNITDIR)/$${f##*/}"; \
+			[ -z "$$list" ] || echo "$(UNITDIR)/$${f##*/}" >> "$$list"; \
+		done; \
+		for f in "$$dir"/sysusers.d/*.conf; do \
+			[ -f "$$f" ] || continue; \
+			install -D -m 0644 "$$f" "$(DESTDIR)$(SYSUSERSDIR)/$${f##*/}"; \
+			[ -z "$$list" ] || echo "$(SYSUSERSDIR)/$${f##*/}" >> "$$list"; \
+		done; \
 		for f in "$$dir"/include/*.bpfc; do \
 			[ -f "$$f" ] || continue; \
 			install -D -m 0644 "$$f" "$(DESTDIR)$(SYSCONFDIR)/bpfc/include/$${f##*/}"; \
@@ -274,9 +286,10 @@ endif
 apk: $(TARBALL)
 	rm -rf $(APKTOP) && mkdir -p $(APKTOP)/src $(APKTOP)/packages
 	sed -e 's/@VERSION@/$(VERSION)/g' dist/alpine/APKBUILD.in > $(APKTOP)/src/APKBUILD
-	cp $(TARBALL) dist/alpine/bpfcd.initd dist/alpine/bpfcd.confd dist/alpine/bpfc.pre-install dist/alpine/bpfc.post-upgrade \
+	cp $(TARBALL) dist/alpine/bpfcd.initd dist/alpine/bpfcd.confd dist/alpine/bpfc-flows-snapshot.initd \
+		dist/alpine/bpfc.pre-install dist/alpine/bpfc.post-upgrade dist/alpine/bpfc-flowmon.pre-install \
 		dist/alpine/bpfc-programs.post-upgrade dist/alpine/bpfc-flowmon.post-upgrade $(APKTOP)/src/
-	cd $(APKTOP)/src && printf 'sha512sums="\n%s\n"\n' "$$(sha512sum $(TARBALL) bpfcd.initd bpfcd.confd)" >> APKBUILD
+	cd $(APKTOP)/src && printf 'sha512sums="\n%s\n"\n' "$$(sha512sum $(TARBALL) bpfcd.initd bpfcd.confd bpfc-flows-snapshot.initd)" >> APKBUILD
 	@if command -v abuild >/dev/null; then \
 		cd $(APKTOP)/src && env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL BPFC_STATIC=$(APK_STATIC) REPODEST=$(APKTOP)/packages abuild -r; \
 	elif [ -n "$(CONTAINER_ENGINE)" ]; then \

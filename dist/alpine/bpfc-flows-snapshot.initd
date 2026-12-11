@@ -1,0 +1,28 @@
+#!/sbin/openrc-run
+# bpfc-flows-snapshot: replaces /run/bpfc-flows/snapshot every few seconds, so
+# members of the bpfc-view group can run bpfc-flows as themselves.
+#
+# Network namespace <name> (bpfc-flows -n <name> reads it):
+#   ln -s bpfc-flows-snapshot /etc/init.d/bpfc-flows-snapshot.pod1 && rc-update add bpfc-flows-snapshot.pod1
+# Interval: bpfc_flows_every in /etc/conf.d/bpfc-flows-snapshot (default 5 s).
+
+description="bpfc-flows snapshots of flowmon's maps, for users who aren't root"
+
+_netns="${RC_SVCNAME#bpfc-flows-snapshot.}"
+[ "$_netns" = "$RC_SVCNAME" ] && _netns=
+_dir="/run/bpfc-flows${_netns:+/netns/$_netns}"
+
+command=/usr/sbin/bpfc-flows
+command_args="${_netns:+-n $_netns} --snapshot $_dir --every ${bpfc_flows_every:-5}"
+command_background=yes
+pidfile="/run/bpfc-flows-snapshot${_netns:+.$_netns}.pid"
+
+depend() {
+	need localmount
+	after bpfcd
+}
+
+stop_post() {
+	# No snapshot left behind to look current once the service is stopped.
+	rm -f "$_dir/snapshot"
+}

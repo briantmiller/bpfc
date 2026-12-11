@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
 # bpfc-flows - display BPFC flow-monitor maps.  Pure bash (4.4 or later): besides
 # bash it runs only bpfc (-R, which joins the maps), sort(1) to order the flows,
-# and mkdir/mv for the state file.  Run as root or an account permitted to read bpffs (and /proc/timer_list,
-# the monotonic clock the maps' timestamps use; /proc/uptime otherwise).
+# and mkdir/mv for the state file (--snapshot: also stat, chgrp, chmod, mktemp).
+# Reading the maps needs root (bpffs, and /proc/timer_list, the monotonic clock
+# the maps' timestamps use; /proc/uptime otherwise). Other users read a snapshot
+# root writes (--snapshot, bpfc-flows-snapshot.service; --from).
 set -euo pipefail
 shopt -s nullglob
 
 BPFC_BIN=${BPFC_BIN:-bpfc}
+STATE_SET=${STATE_FILE:+1}
 STATE_FILE=${STATE_FILE:-${BPFC_STATE_DIR:-/run/bpfc}/bpfc-flows.prev}
-MAP_DIR=${BPFC_MAP_DIR:-}; NETNS=
+MAP_DIR=${BPFC_MAP_DIR:-}; NETNS=; MAP_DIR_SET=${BPFC_MAP_DIR:+1}
+# Snapshots for other users: written by root into SNAP_ROOT (per namespace:
+# SNAP_ROOT/netns/<name>), read with --from or, by a user who isn't root,
+# from there by default.
+SNAP_ROOT=${BPFC_FLOWS_SNAPSHOTS:-/run/bpfc-flows}
+SNAP_DIR=; SNAP_EVERY=0; SNAP_GROUP=bpfc-view; FROM=
 ORIG_ARGS=("$@")
 WATCH=0; FORMAT=table; SORT=bps-total; REVERSE=0; LIMIT=0; ACTIVE=60; SHOW_L2=0; SHOW_TCP=0; SHOW_DNS=0
 FILTERS=()
@@ -47,10 +55,23 @@ Usage: bpfc-flows [options]
                           in parentheses where it differs
   --json | --csv          emit machine-readable output (default: table; all fields included)
   --bpfc PATH             path to bpfc binary (default: BPFC_BIN or bpfc)
-  --state PATH            prior-snapshot state path (default: /run/bpfc/bpfc-flows.prev,
-                          or the -n namespace's state directory)
+  --state PATH            prior-sample state path (default: /run/bpfc/bpfc-flows.prev,
+                          or the -n namespace's state directory; for a user who isn't
+                          root, $XDG_RUNTIME_DIR/bpfc-flows/ or ~/.cache/bpfc-flows/)
   -m, --map-dir DIR       pinned map directory (default: map_dir in /etc/bpfc/bpfc.conf, else /sys/fs/bpf)
   -n, --netns NAME        network namespace NAME: run inside it, with its map directory
+                          (with a snapshot: read that namespace's snapshot)
+
+Snapshots, for users who aren't root:
+  --snapshot DIR          (root) write the maps, interface names and clock to DIR/snapshot,
+                          replaced in one step, readable by the group (directory 0750,
+                          file 0640); the service runs: --snapshot /run/bpfc-flows --every 5
+  --every SEC             with --snapshot: write one every SEC seconds until stopped
+  --group NAME            with --snapshot: the group that may read it (default bpfc-view;
+                          a group that doesn't exist: root only)
+  --from PATH             read a snapshot (a file, or a directory holding one) instead of
+                          the maps. Default for a user who isn't root, when -m isn't given:
+                          /run/bpfc-flows/snapshot (-n NAME: /run/bpfc-flows/netns/NAME/)
   -h, --help              show this help
 
 Notes: source/destination metadata is fixed by the first observed packet for a
@@ -93,8 +114,12 @@ while (($#)); do
     --json) FORMAT=json; shift;;
     --csv) FORMAT=csv; shift;;
     --bpfc) BPFC_BIN=${2:?missing path}; shift 2;;
-    --state) STATE_FILE=${2:?missing path}; shift 2;;
-    -m|--map-dir) MAP_DIR=${2:?missing directory}; shift 2;;
+    --state) STATE_FILE=${2:?missing path}; STATE_SET=1; shift 2;;
+    -m|--map-dir) MAP_DIR=${2:?missing directory}; MAP_DIR_SET=1; shift 2;;
+    --snapshot) SNAP_DIR=${2:?missing directory}; shift 2;;
+    --every) SNAP_EVERY=${2:?missing seconds}; shift 2;;
+    --group) SNAP_GROUP=${2:?missing group}; shift 2;;
+    --from) FROM=${2:?missing path}; shift 2;;
     -n|--netns) NETNS=${2:?missing namespace}; shift 2;;
     -h|--help) usage; exit 0;;
     *) echo "bpfc-flows: unknown option: $1" >&2; usage >&2; exit 2;;
@@ -118,7 +143,25 @@ netns_reexec() {
   [ -x "$ctl" ] || { echo "Error: -n needs bpfcctl (not found; set BPFCCTL=)" >&2; exit 1; }
   exec "$ctl" -n "$ns" exec -- "$here/${0##*/}" "$@"
 }
-netns_reexec "$NETNS" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+[[ -z $SNAP_DIR || -z $FROM ]] || die '--snapshot and --from exclude each other'
+[[ $SNAP_EVERY =~ ^[0-9]+([.][0-9]+)?$ ]] || die '--every takes seconds'
+[[ $SNAP_EVERY =~ ^0*([.]0*)?$ || -n $SNAP_DIR ]] || die '--every goes with --snapshot'
+# A user who isn't root can't read the maps: read root's snapshot when there
+# is one (unless told where the maps are).
+if [[ -z $FROM && -z $SNAP_DIR && $EUID -ne 0 && -z $MAP_DIR_SET ]]; then
+  d=$SNAP_ROOT${NETNS:+/netns/$NETNS}
+  [[ -r $d/snapshot ]] && FROM=$d
+fi
+if [[ -n $FROM ]]; then
+  [[ -d $FROM ]] && FROM=${FROM%/}/snapshot
+  [[ -r $FROM ]] || die "cannot read the snapshot $FROM"
+  # This user's own state, so rates work between runs.
+  if [[ -z $STATE_SET && $EUID -ne 0 ]]; then
+    STATE_FILE=${XDG_RUNTIME_DIR:-${HOME:-/tmp}/.cache}/bpfc-flows/state${NETNS:+-$NETNS}.prev
+  fi
+else
+  netns_reexec "$NETNS" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+fi
 
 if [ -z "$MAP_DIR" ] && [ -r /etc/bpfc/bpfc.conf ]; then
   while IFS= read -r line || [ -n "$line" ]; do
@@ -346,19 +389,138 @@ make_dump_file
 # (bpfc -R joins the maps on their keys).
 declare -A ROW=()
 NO_ROW=$(printf -- '- %.0s' "${MAPS[@]}")
-load_maps() {
-  local l
-  local -a L
+
+# ---------------------------------------------------------------- one sample
+# What one sample is made of, read from the maps (acquire_live) or from a
+# snapshot (acquire_snapshot):
+#   L_MAPS      bpfc -R of MAPS: "# key ...", then "0x<key> <value|-> ..."
+#   IFNAME      ifindex -> name
+#   NOW_NS      the monotonic clock (the maps' timestamps)
+#   SNAP_TIME   the wall clock (seconds) when it was taken
+#   DNS_CUR, DNS_RING, L_DNSIP, L_DNSNAME   flowmon-dns: FM_DNS_SEQ[0] and [1],
+#               bpfc -R of FM_DNS_IP, "<entry> <hex>" of FM_DNS_NAME (bytes
+#               0-255) for the entries FM_DNS_IP points at; DNS_RING 0: none
+#   OLD_PROG    1: the flowmon program running is older than this tool
+L_MAPS=(); L_DNSIP=(); L_DNSNAME=(); DNS_CUR=0; DNS_RING=0; OLD_PROG=0; SNAP_TIME=0
+acquire_live() {
   local list; list=$(IFS=,; echo "${MAPS[*]}")
   if [[ -n $DUMP ]]; then
     "$BPFC_BIN" -m "$MAP_DIR" -R "$list" > "$DUMP" 2>/dev/null || :
-    mapfile -t L < "$DUMP"
+    mapfile -t L_MAPS < "$DUMP"
   else
-    mapfile -t L < <("$BPFC_BIN" -m "$MAP_DIR" -R "$list" 2>/dev/null || :)
+    mapfile -t L_MAPS < <("$BPFC_BIN" -m "$MAP_DIR" -R "$list" 2>/dev/null || :)
   fi
+  if (( EUID != 0 )) && [[ ! -r $MAP_DIR/FM_FIRST ]] && ! (( ${#L_MAPS[@]} > 1 )); then
+    echo "bpfc-flows: cannot read the maps in $MAP_DIR as $(id -un 2>/dev/null || echo "uid $EUID"): run as root, or read root's snapshot (bpfc-flows-snapshot.service and the $SNAP_GROUP group; --from)" >&2
+  fi
+  OLD_PROG=0
+  [[ -e $MAP_DIR/FM_META && ! -e $MAP_DIR/FM_RMETA ]] && OLD_PROG=1
+  load_ifnames; mono_ns
+  printf -v SNAP_TIME '%(%s)T' -1
+  acquire_dns_live
+}
+
+acquire_dns_live() {
+  local l v seq slot
+  local -A WANT=()
+  DNS_CUR=0; DNS_RING=0; L_DNSIP=(); L_DNSNAME=()
+  [[ -e $MAP_DIR/FM_DNS_IP && -e $MAP_DIR/FM_DNS_NAME ]] || return 0
+  while read -r l; do
+    [[ $l =~ Key:\ 0x0*([0-9a-f]+)\ -\>\ Value:\ (0x[0-9a-f]+) ]] || continue
+    [[ ${BASH_REMATCH[1]} == 1 ]] && DNS_RING=$(( BASH_REMATCH[2] )) || DNS_CUR=$(( BASH_REMATCH[2] ))
+  done < <("$BPFC_BIN" -m "$MAP_DIR" -r FM_DNS_SEQ 2>/dev/null)
+  (( DNS_RING > 0 )) || return 0
+  mapfile -t L_DNSIP < <("$BPFC_BIN" -m "$MAP_DIR" -R FM_DNS_IP 2>/dev/null)
+  for l in "${L_DNSIP[@]}"; do
+    [[ $l == 0x* ]] || continue
+    v=${l#* }; [[ $v == 0x* ]] || continue
+    (( seq = v - 1, seq >= 0 && DNS_CUR - seq <= DNS_RING - 64 )) || continue
+    (( slot = seq % DNS_RING, 1 )); WANT[$slot]=1
+  done
+  (( ${#WANT[@]} )) || return 0
+  mapfile -t L_DNSNAME < <(printf '%s\n' "${!WANT[@]}" | "$BPFC_BIN" -m "$MAP_DIR" -B FM_DNS_NAME@0:256 2>/dev/null)
+}
+
+# The snapshot format: a magic line, header lines, then sections.
+SNAP_MAGIC='# bpfc-flows snapshot 1'
+acquire_snapshot() {
+  local -a S
+  local l sec= n=0 ok=0
+  mapfile -t S < "$FROM" || die "cannot read the snapshot $FROM"
+  [[ ${S[0]-} == "$SNAP_MAGIC" ]] || die "$FROM is not a bpfc-flows snapshot of this version"
+  L_MAPS=(); L_DNSIP=(); L_DNSNAME=(); IFNAME=(); DNS_CUR=0; DNS_RING=0; OLD_PROG=0
+  for l in "${S[@]:1}"; do
+    case $l in
+      '[end]') ok=1; break;;
+      '['*']') sec=${l:1:-1}; continue;;
+    esac
+    case $sec in
+      '') case $l in
+            'now '*) NOW_NS=${l#now };;
+            'time '*) SNAP_TIME=${l#time };;
+            'old-program '*) OLD_PROG=${l#old-program };;
+            'dns '*) read -r _ DNS_CUR DNS_RING <<<"$l";;
+          esac;;
+      maps) L_MAPS+=("$l");;
+      ifnames) IFNAME[${l%% *}]=${l#* };;
+      dns-ip) L_DNSIP+=("$l");;
+      dns-names) L_DNSNAME+=("$l");;
+    esac
+  done
+  (( ok )) || die "the snapshot $FROM is incomplete"
+  [[ $NOW_NS =~ ^[0-9]+$ && $SNAP_TIME =~ ^[0-9]+$ && $DNS_CUR =~ ^[0-9]+$ && $DNS_RING =~ ^[0-9]+$ ]] ||
+    die "the snapshot $FROM is damaged"
+}
+
+# --snapshot: the sample just acquired, written to SNAP_DIR/snapshot.
+SNAP_GID_OK=
+snapshot_write() {
+  local d=${SNAP_DIR%/} owner mode tmp k
+  if [[ -z $SNAP_GID_OK ]]; then
+    SNAP_GID_OK=0
+    if getent group "$SNAP_GROUP" >/dev/null 2>&1 || grep -q "^$SNAP_GROUP:" /etc/group 2>/dev/null; then
+      SNAP_GID_OK=1
+    else
+      echo "bpfc-flows: group $SNAP_GROUP doesn't exist: only root can read the snapshots (groupadd -r $SNAP_GROUP)" >&2
+    fi
+  fi
+  [[ ! -L $d ]] || die "$d is a symbolic link: not writing snapshots there"
+  [[ -e $d ]] || mkdir -p -m 0750 -- "$d" || die "cannot create $d"
+  [[ -d $d ]] || die "$d is not a directory"
+  read -r owner mode < <(stat -c '%u %a' -- "$d")
+  (( owner == EUID )) || die "$d belongs to uid $owner, not $EUID: not writing snapshots there"
+  (( (8#$mode & 8#022) == 0 )) || die "$d is writable by others: not writing snapshots there"
+  if (( SNAP_GID_OK )); then chgrp "$SNAP_GROUP" "$d"; fi
+  chmod 0750 "$d"
+  tmp=$(mktemp "$d/.snapshot.XXXXXX") || die "cannot write in $d"
+  {
+    printf '%s\n' "$SNAP_MAGIC" "now $NOW_NS" "time $SNAP_TIME" "old-program $OLD_PROG" "dns $DNS_CUR $DNS_RING" '[maps]'
+    (( ${#L_MAPS[@]} == 0 )) || printf '%s\n' "${L_MAPS[@]}"
+    echo '[ifnames]'
+    for k in "${!IFNAME[@]}"; do printf '%s %s\n' "$k" "${IFNAME[$k]}"; done
+    echo '[dns-ip]'
+    (( ${#L_DNSIP[@]} == 0 )) || printf '%s\n' "${L_DNSIP[@]}"
+    echo '[dns-names]'
+    (( ${#L_DNSNAME[@]} == 0 )) || printf '%s\n' "${L_DNSNAME[@]}"
+    echo '[end]'
+  } > "$tmp" || { rm -f "$tmp"; die "cannot write $tmp"; }
+  if (( SNAP_GID_OK )); then chgrp "$SNAP_GROUP" "$tmp"; fi
+  chmod 0640 "$tmp"
+  mv -f "$tmp" "$d/snapshot" || { rm -f "$tmp"; die "cannot replace $d/snapshot"; }
+}
+
+acquire() {
+  if [[ -n $FROM ]]; then acquire_snapshot; else acquire_live; fi
+}
+
+load_maps() {
+  local l
   ROW=()
-  # "# key FM_FIRST ...", then "0x<key> <value|-> ..."
-  for l in "${L[@]}"; do [[ $l == 0x* ]] && ROW[${l%% *}]=${l#* }; done
+  for l in "${L_MAPS[@]}"; do [[ $l == 0x* ]] && ROW[${l%% *}]=${l#* }; done
+  if (( OLD_PROG )) && [[ -z ${OLD_WARNED-} ]]; then
+    OLD_WARNED=1
+    echo "bpfc-flows: the flowmon program running is older than bpfc-flows (no FM_RMETA map): directions and DSCP each way are missing; reload it (bpfc-flowmon-setup install, or bpfcctl reload)" >&2
+  fi
 }
 # ---------------------------------------------------------------- DNS names
 # flowmon-dns (20.bpfc): FM_DNS_IP maps an address to the sequence number + 1
@@ -382,31 +544,24 @@ dns_wire() {                    # dns_wire HEX: the dotted name, in REPLY
 }
 load_dns() {
   DNS_Q=(); DNS_C=()
-  [[ -e $MAP_DIR/FM_DNS_IP && -e $MAP_DIR/FM_DNS_NAME ]] || {
+  (( DNS_RING > 0 )) || {
     (( SHOW_DNS )) && echo "bpfc-flows: no DNS names: flowmon-dns (20.bpfc) is not loaded" >&2
     return 0; }
-  local l cur=0 ring=0 v seq slot hx
-  local -a L
-  local -A SLOT_OF=() WANT=() QN=() CN=()
-  while read -r l; do
-    [[ $l =~ Key:\ 0x0*([0-9a-f]+)\ -\>\ Value:\ (0x[0-9a-f]+) ]] || continue
-    [[ ${BASH_REMATCH[1]} == 1 ]] && ring=$(( BASH_REMATCH[2] )) || cur=$(( BASH_REMATCH[2] ))
-  done < <("$BPFC_BIN" -m "$MAP_DIR" -r FM_DNS_SEQ 2>/dev/null)
-  (( ring > 0 )) || return 0
-  mapfile -t L < <("$BPFC_BIN" -m "$MAP_DIR" -R FM_DNS_IP 2>/dev/null)
-  for l in "${L[@]}"; do
+  local l cur=$DNS_CUR ring=$DNS_RING v seq slot hx
+  local -A SLOT_OF=() QN=() CN=()
+  for l in "${L_DNSIP[@]}"; do
     [[ $l == 0x* ]] || continue
     v=${l#* }; [[ $v == 0x* ]] || continue
     (( seq = v - 1, seq >= 0 && cur - seq <= ring - 64 )) || continue
     (( slot = seq % ring, 1 ))
-    SLOT_OF[$(( ${l%% *} & 0xffffffff ))]=$slot; WANT[$slot]=1
+    SLOT_OF[$(( ${l%% *} & 0xffffffff ))]=$slot
   done
-  (( ${#WANT[@]} )) || return 0
-  while read -r slot hx; do
-    [[ $hx != - ]] || continue
+  for l in "${L_DNSNAME[@]}"; do
+    read -r slot hx <<<"$l"
+    [[ $slot =~ ^[0-9]+$ && $hx =~ ^[0-9a-f]+$ ]] || continue
     dns_wire "${hx:0:256}"; QN[$slot]=$REPLY
     dns_wire "${hx:256:256}"; CN[$slot]=$REPLY
-  done < <(printf '%s\n' "${!WANT[@]}" | "$BPFC_BIN" -m "$MAP_DIR" -B FM_DNS_NAME@0:256 2>/dev/null)
+  done
   for v in "${!SLOT_OF[@]}"; do
     slot=${SLOT_OF[$v]}
     [[ -n ${QN[$slot]} ]] || continue
@@ -439,19 +594,31 @@ load_ifnames() {
 # directions fwd, rev and the hooks I, E: TDATA RTXP RTXB LOSSP LOSSB.
 declare -A PREV=(); PREV_LOADED=0
 STATE_MAGIC='# bpfc-flows state 2'
-load_state() {
+# STATE_FILE holds the last sample, STATE_FILE.0 the one before: reading the
+# same snapshot twice (it changes every few seconds) compares with the one
+# before, instead of with itself.
+read_state() {     # read_state FILE: into PREV; STATE_T = its time (0: none)
   local line k rest
-  PREV=()
-  [[ -r $STATE_FILE ]] || return 0
+  PREV=(); STATE_T=0
+  [[ -r $1 ]] || return 0
   { read -r line && [[ $line == "$STATE_MAGIC" ]] || return 0
     while read -r k rest; do [[ -z $k ]] || PREV[$k]=$rest; done
-  } < "$STATE_FILE"
+  } < "$1"
+  for k in "${!PREV[@]}"; do STATE_T=${PREV[$k]%% *}; break; done
+}
+load_state() {
+  read_state "$STATE_FILE"
+  SAVED_T=$STATE_T
+  if (( STATE_T && STATE_T == NOW_NS )); then read_state "$STATE_FILE.0"; fi
 }
 save_state() {
   local tmp="$STATE_FILE.$$"
-  [[ -d ${STATE_FILE%/*} ]] || mkdir -p "${STATE_FILE%/*}" 2>/dev/null || return 0
+  (( ${SAVED_T:-0} != NOW_NS )) || return 0          # the same sample: nothing new
+  [[ -d ${STATE_FILE%/*} ]] || (umask 077; mkdir -p "${STATE_FILE%/*}") 2>/dev/null || return 0
+  [[ ! -e $STATE_FILE ]] || mv -f "$STATE_FILE" "$STATE_FILE.0" 2>/dev/null || :
   { printf '%s\n' "$STATE_MAGIC"; (( ${#STATE_LINES[@]} == 0 )) || printf '%s\n' "${STATE_LINES[@]}"; } > "$tmp" 2>/dev/null &&
     mv -f "$tmp" "$STATE_FILE" 2>/dev/null || rm -f "$tmp" 2>/dev/null || :
+  SAVED_T=$NOW_NS
 }
 
 # One pass over the flows: ROWS[n] is the row formatted for FORMAT, SK[n] its
@@ -723,12 +890,17 @@ out_table() {
   done
   set +f
   if [[ -n $SAMPLE ]]; then x="${SAMPLE}s"; else x='none (first sample)'; fi
-  echo "Flows: ${#ORDER[@]}  active-window: ${ACTIVE}s  rate-sample: $x"
+  local age=
+  if [[ -n $FROM ]]; then
+    printf -v age '%(%s)T' -1; (( age -= SNAP_TIME, age < 0 && (age = 0), 1 ))
+    age="  snapshot: ${age}s old"
+  fi
+  echo "Flows: ${#ORDER[@]}  active-window: ${ACTIVE}s  rate-sample: $x$age"
 }
 
 dump_once() {
   local t=0 k line
-  load_maps; load_dns; load_ifnames; mono_ns
+  load_maps; load_dns
   (( PREV_LOADED )) || { load_state; PREV_LOADED=1; }
   for k in "${!PREV[@]}"; do t=${PREV[$k]%% *}; break; done
   SAMPLE=
@@ -747,13 +919,29 @@ dump_once() {
   esac
 }
 
-if [[ ! $WATCH =~ ^0*([.]0*)?$ ]]; then
+pause() {
+  if [[ -n $SLEEP_FD ]]; then read -rt "$1" -u "$SLEEP_FD" _ || :; else sleep "$1"; fi
+}
+SLEEP_FD=
+if [[ -n $SNAP_DIR ]]; then
+  if [[ ! $SNAP_EVERY =~ ^0*([.]0*)?$ ]]; then
+    exec {SLEEP_FD}<> <(:) 2>/dev/null || SLEEP_FD=
+    while :; do acquire; snapshot_write; pause "$SNAP_EVERY"; done
+  fi
+  acquire; snapshot_write
+elif [[ ! $WATCH =~ ^0*([.]0*)?$ ]]; then
   exec {SLEEP_FD}<> <(:) 2>/dev/null || SLEEP_FD=
+  LAST_NOW=
   while :; do
-    printf '\033[H\033[2J'
-    dump_once                            # keeps the previous sample in memory
-    if [[ -n $SLEEP_FD ]]; then read -rt "$WATCH" -u "$SLEEP_FD" _ || :; else sleep "$WATCH"; fi
+    acquire
+    if [[ $NOW_NS != "$LAST_NOW" ]]; then  # a snapshot that hasn't changed: keep the screen
+      LAST_NOW=$NOW_NS
+      printf '\033[H\033[2J'
+      dump_once                          # keeps the previous sample in memory
+    fi
+    pause "$WATCH"
   done
 else
+  acquire
   dump_once
 fi

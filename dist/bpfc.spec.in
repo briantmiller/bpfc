@@ -199,6 +199,27 @@ fi
 %dir %{_datadir}/bpfc
 %{_docdir}/%{name}-programs/
 
+%pre flowmon
+# Members may read flowmon's flows from bpfc-flows-snapshot.service's
+# snapshots. Also declared in sysusers.d, which rpm 4.19 (RHEL 10) applies.
+getent group bpfc-view >/dev/null || groupadd -r bpfc-view
+exit 0
+
+%post flowmon
+%{?systemd_post:%systemd_post bpfc-flows-snapshot.service}
+
+%preun flowmon
+%{?systemd_preun:%systemd_preun bpfc-flows-snapshot.service}
+if [ $1 -eq 0 ] && [ -d /run/systemd/system ]; then
+    systemctl --no-reload stop 'bpfc-flows-snapshot@*.service' >/dev/null 2>&1 || :
+fi
+
+%postun flowmon
+%{?systemd_postun_with_restart:%systemd_postun_with_restart bpfc-flows-snapshot.service}
+if [ $1 -ge 1 ] && [ -d /run/systemd/system ]; then
+    systemctl try-restart 'bpfc-flows-snapshot@*.service' >/dev/null 2>&1 || :
+fi
+
 %posttrans flowmon
 # Upgrade: bpfcd recompiles flowmon's programs with the new files and lists
 # any that fail (--once: not again in this upgrade).
@@ -212,6 +233,11 @@ fi
 
 %changelog
 * Thu Dec 10 2026 bpfc maintainers <brun064@gmail.com> - @VERSION@-@RELEASE@
+- bpfc-flowmon: flows for users who aren't root. bpfc-flows-snapshot.service
+  (and @<netns>) runs bpfc-flows --snapshot /run/bpfc-flows --every 5, a
+  file readable by the new bpfc-view group; bpfc-flows --from reads one, by
+  default for a user who isn't root, with the rates kept in the user's own
+  state. bpfc-flows warns when the flowmon program running is older
 - New package bpfc-flowmon (architecture-specific): flowmon, flowmon-dns
   and bpfc-flows, moved from bpfc-programs (which recommends it). The
   programs are installed in /usr/share/bpfc/flowmon; the new

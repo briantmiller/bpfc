@@ -1,0 +1,23 @@
+[Unit]
+Description=bpfc-flows snapshots of flowmon's maps in network namespace %i, for users who aren't root
+# Members of the bpfc-view group read them with bpfc-flows -n %i
+# (/run/bpfc-flows/netns/%i/snapshot).
+After=bpfcd-netns@%i.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/bpfc-flows -n %i --snapshot /run/bpfc-flows/netns/%i --every 5
+ExecStopPost=/bin/rm -f /run/bpfc-flows/netns/%i/snapshot
+Restart=on-failure
+RestartSec=5s
+
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+# bpfcctl exec enters the namespace (CAP_SYS_ADMIN); CAP_CHOWN gives the
+# snapshot to the bpfc-view group.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_BPF CAP_CHOWN CAP_SYS_CHROOT
+
+[Install]
+WantedBy=multi-user.target
