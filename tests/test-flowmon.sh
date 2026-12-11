@@ -47,6 +47,11 @@ check "flowmon uses 18 maps per hook" eval '[ "$(ls "$T/bpf" | grep -c "^FM_.*_I
 check "flowmon without decapsulation verifies"  eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -s FM_DECAP=0 -f "$SH/flowmon.bpfc" >/dev/null 2>&1'
 check "flowmon at the deepest walk verifies"    eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -s ENCAP_DEPTH=12 -f "$SH/flowmon.bpfc" >/dev/null 2>&1'
 check "flowmon on a PPP device verifies"        eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -s HOOK=ingress -s L3OFF=0 -s IFTYPE=512 -s IFKIND=ppp -f "$SH/flowmon.bpfc" >/dev/null 2>&1'
+for f in flowmon flowmon-dns; do
+	for d in ingress egress; do
+		check "$f $d compiles without warnings" eval '! "$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -d '$d' -f "$SH/'$f'.bpfc" 2>&1 | grep -i warning'
+	done
+done
 
 # bpfc-flowmon-setup (with dash, as on a small system): the files it writes
 # into interfaces.d, their settings, and what it refuses or reports.

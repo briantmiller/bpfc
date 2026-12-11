@@ -160,7 +160,10 @@ if M ne 0;
 
         # The ring entry for this response.
         decl SEQ 8; calc-map add FM_DNS_SEQ 0 1 SEQ;
-        decl SLOT 4; set val SLOT %SEQ; calc mod SLOT $DNS_ENTRIES;
+        # The entry: SEQ % DNS_ENTRIES, worked out on all 8 bytes (as
+        # bpfc-flows does), then narrowed to the 4-byte key it fits in.
+        decl SL8 8; set val SL8 %SEQ; calc mod SL8 $DNS_ENTRIES;
+        decl SLOT 4; set val SLOT %SL8[-4:]; free SL8;
         calc add SEQ 1;
         if QLEN gt 128; set val QLEN 128; end-if;
         save-packet-keyed FM_DNS_NAME %SLOT %QLEN %Q 0;
