@@ -23,6 +23,7 @@ DATADIR   ?= $(PREFIX)/share
 DOCDIR    ?= $(PREFIX)/share/doc/bpfc
 CONTAINER_DOCDIR ?= $(PREFIX)/share/doc/bpfc-container
 PROGRAMS_DOCDIR ?= $(PREFIX)/share/doc/bpfc-programs
+FLOWMON_DOCDIR ?= $(PREFIX)/share/doc/bpfc-flowmon
 SYSCONFDIR ?= /etc
 UNITDIR   ?= $(PREFIX)/lib/systemd/system
 LIBEXECDIR ?= $(PREFIX)/libexec
@@ -67,9 +68,10 @@ $(CTL): bpfcd/bpfcctl.c $(COMMON_SRC) $(COMMON_HDR)
 	$(CC) $(CFLAGS) $(DAEMON_CFLAGS) $(LDFLAGS) $(STATIC_LDFLAGS) -o $@ bpfcd/bpfcctl.c $(COMMON_SRC)
 
 # install = install-core (the bpfc package) + install-container
-# (bpfc-container) + install-programs (bpfc-programs), so packaging can
-# install each package's files on their own (debian/rules does).
-install: install-core install-container install-programs
+# (bpfc-container) + install-programs (bpfc-programs) + install-flowmon
+# (bpfc-flowmon), so packaging can install each package's files on their own
+# (debian/rules does).
+install: install-core install-container install-programs install-flowmon
 
 install-core: all
 	install -D -m 0755 $(TARGET) $(DESTDIR)$(SBINDIR)/bpfc
@@ -123,26 +125,43 @@ install-container:
 #   programs/<name>/profiles/*.profile   -> DATADIR/bpfc/<name>/profiles, and
 #                                           SYSCONFDIR/bpfc/<name>/profiles.d
 #                                           is created for local profiles
+#   programs/<name>/share/*              -> DATADIR/bpfc/<name>/ (programs
+#                                           that installed files include)
 #   programs/<name>/*.md                 -> PROGRAMS_DOCDIR/<name>/
 #   programs/<name>/examples/            -> PROGRAMS_DOCDIR/<name>/examples/
 #   programs/<name>/include/*.bpfc       -> SYSCONFDIR/bpfc/include/ (bpfc's
 #                                           include path; config files)
 # A tool that names /usr/share/bpfc/<name>/ is told where DATADIR put it.
 # PROGRAMS_FILELIST, when set, receives the RPM %files entries for what was
-# installed outside DATADIR/bpfc and PROGRAMS_DOCDIR (the spec uses it).
+# installed outside PROGRAMS_DOCDIR (the spec uses it).
+#
+# Programs in SEPARATE_PROGRAMS have a package of their own, bpfc-<name>
+# (architecture-specific), and are not in bpfc-programs: install-<name>
+# installs one, with the same rules, its documents straight in its own
+# <NAME>_DOCDIR and its file list in <NAME>_FILELIST.
+SEPARATE_PROGRAMS = flowmon
 PROGRAMS_FILELIST ?=
+FLOWMON_FILELIST ?=
+PROGRAM_DIRS ?= $(filter-out $(addprefix programs/,$(SEPARATE_PROGRAMS)),$(patsubst %/,%,$(sort $(wildcard programs/*/))))
+# 1: documents in PROGRAMS_DOCDIR/<name>/; 0: straight in PROGRAMS_DOCDIR.
+PROGRAMS_DOC_PER_NAME ?= 1
+
+install-flowmon:
+	@$(MAKE) --no-print-directory install-programs PROGRAM_DIRS=programs/flowmon \
+		PROGRAMS_DOCDIR='$(FLOWMON_DOCDIR)' PROGRAMS_DOC_PER_NAME=0 PROGRAMS_FILELIST='$(FLOWMON_FILELIST)'
 
 install-programs:
 	@set -e; \
 	list='$(PROGRAMS_FILELIST)'; [ -z "$$list" ] || : > "$$list"; \
 	install -d -m 0755 $(DESTDIR)$(SBINDIR) $(DESTDIR)$(DATADIR)/bpfc $(DESTDIR)$(PROGRAMS_DOCDIR); \
-	for dir in programs/*/; do \
+	for dir in $(PROGRAM_DIRS); do \
 		[ -d "$$dir" ] || continue; \
 		dir=$${dir%/}; name=$${dir#programs/}; \
+		doc="$(DESTDIR)$(PROGRAMS_DOCDIR)"; [ '$(PROGRAMS_DOC_PER_NAME)' = 0 ] || doc="$$doc/$$name"; \
 		for f in "$$dir"/*; do \
 			[ -f "$$f" ] || continue; \
 			case $$f in \
-			*.md) install -D -m 0644 "$$f" "$(DESTDIR)$(PROGRAMS_DOCDIR)/$$name/$${f##*/}"; continue ;; \
+			*.md) install -D -m 0644 "$$f" "$$doc/$${f##*/}"; continue ;; \
 			esac; \
 			[ -x "$$f" ] || continue; \
 			dst="$(DESTDIR)$(SBINDIR)/$${f##*/}"; \
@@ -159,6 +178,13 @@ install-programs:
 			install -m 0644 "$$dir"/profiles/*.profile "$(DESTDIR)$(DATADIR)/bpfc/$$name/profiles/"; \
 			[ -z "$$list" ] || printf '%%dir %s\n' "$(SYSCONFDIR)/bpfc/$$name" "$(SYSCONFDIR)/bpfc/$$name/profiles.d" >> "$$list"; \
 		fi; \
+		for f in "$$dir"/share/*; do \
+			[ -f "$$f" ] || continue; \
+			install -D -m 0644 "$$f" "$(DESTDIR)$(DATADIR)/bpfc/$$name/$${f##*/}"; \
+		done; \
+		if [ -d "$(DESTDIR)$(DATADIR)/bpfc/$$name" ] && [ -n "$$list" ]; then \
+			echo "$(DATADIR)/bpfc/$$name/" >> "$$list"; \
+		fi; \
 		for f in "$$dir"/include/*.bpfc; do \
 			[ -f "$$f" ] || continue; \
 			install -D -m 0644 "$$f" "$(DESTDIR)$(SYSCONFDIR)/bpfc/include/$${f##*/}"; \
@@ -166,7 +192,7 @@ install-programs:
 		done; \
 		if [ -d "$$dir/examples" ]; then \
 			(cd "$$dir" && find examples -type f) | while IFS= read -r f; do \
-				install -D -m 0644 "$$dir/$$f" "$(DESTDIR)$(PROGRAMS_DOCDIR)/$$name/$$f"; \
+				install -D -m 0644 "$$dir/$$f" "$$doc/$$f"; \
 			done; \
 		fi; \
 	done
@@ -249,7 +275,7 @@ apk: $(TARBALL)
 	rm -rf $(APKTOP) && mkdir -p $(APKTOP)/src $(APKTOP)/packages
 	sed -e 's/@VERSION@/$(VERSION)/g' dist/alpine/APKBUILD.in > $(APKTOP)/src/APKBUILD
 	cp $(TARBALL) dist/alpine/bpfcd.initd dist/alpine/bpfcd.confd dist/alpine/bpfc.pre-install dist/alpine/bpfc.post-upgrade \
-		dist/alpine/bpfc-programs.post-upgrade $(APKTOP)/src/
+		dist/alpine/bpfc-programs.post-upgrade dist/alpine/bpfc-flowmon.post-upgrade $(APKTOP)/src/
 	cd $(APKTOP)/src && printf 'sha512sums="\n%s\n"\n' "$$(sha512sum $(TARBALL) bpfcd.initd bpfcd.confd)" >> APKBUILD
 	@if command -v abuild >/dev/null; then \
 		cd $(APKTOP)/src && env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL BPFC_STATIC=$(APK_STATIC) REPODEST=$(APKTOP)/packages abuild -r; \
@@ -277,9 +303,10 @@ ARCH_STATIC ?= 0
 MAKEPKG_OPTS ?=
 arch: $(TARBALL)
 	rm -rf $(ARCHTOP) && mkdir -p $(ARCHTOP)
-	cp $(TARBALL) dist/arch/bpfc.install dist/arch/bpfc-programs.install $(ARCHTOP)/
-	backup=$$(for f in programs/*/include/*.bpfc; do [ -f "$$f" ] && printf "'etc/bpfc/include/%s' " "$${f##*/}"; done); \
-	sed -e 's/@VERSION@/$(VERSION)/g' -e "s|@PROGRAMS_BACKUP@|$${backup% }|" \
+	cp $(TARBALL) dist/arch/bpfc.install dist/arch/bpfc-programs.install dist/arch/bpfc-flowmon.install $(ARCHTOP)/
+	backup=$$(for d in $(PROGRAM_DIRS); do for f in $$d/include/*.bpfc; do [ -f "$$f" ] && printf "'etc/bpfc/include/%s' " "$${f##*/}"; done; done); \
+	fbackup=$$(for f in programs/flowmon/include/*.bpfc; do [ -f "$$f" ] && printf "'etc/bpfc/include/%s' " "$${f##*/}"; done); \
+	sed -e 's/@VERSION@/$(VERSION)/g' -e "s|@PROGRAMS_BACKUP@|$${backup% }|" -e "s|@FLOWMON_BACKUP@|$${fbackup% }|" \
 	    -e "s/@SHA256@/'$$(sha256sum $(TARBALL) | cut -d' ' -f1)'/" dist/arch/PKGBUILD.in > $(ARCHTOP)/PKGBUILD
 	@if command -v makepkg >/dev/null && [ "$$(id -u)" -ne 0 ]; then \
 		cd $(ARCHTOP) && env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL BPFC_STATIC=$(ARCH_STATIC) makepkg -f $(MAKEPKG_OPTS); \

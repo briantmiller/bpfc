@@ -1,6 +1,7 @@
 #!/usr/bin/make -f
-# Debian packaging for bpfc: the same three packages as the RPMs (bpfc,
-# bpfc-container, bpfc-programs), each installed by its own make target.
+# Debian packaging for bpfc: the same four packages as the RPMs (bpfc,
+# bpfc-container, bpfc-programs, bpfc-flowmon), each installed by its own
+# make target.
 #
 #   make deb                                     (from the source tree)
 #   dpkg-buildpackage -us -uc -b                 (in an unpacked tree)
@@ -18,7 +19,7 @@ MAKE_VARS = VERSION=$(DEB_VERSION_UPSTREAM) STATIC=$(STATIC) \
 	PREFIX=/usr SYSCONFDIR=/etc LIBEXECDIR=/usr/libexec LOCALSTATEDIR=/var/lib \
 	UNITDIR=$(UNITDIR) SYSUSERSDIR=/usr/lib/sysusers.d \
 	DOCDIR=/usr/share/doc/bpfc CONTAINER_DOCDIR=/usr/share/doc/bpfc-container \
-	PROGRAMS_DOCDIR=/usr/share/doc/bpfc-programs
+	PROGRAMS_DOCDIR=/usr/share/doc/bpfc-programs FLOWMON_DOCDIR=/usr/share/doc/bpfc-flowmon
 
 %:
 	dh $@
@@ -36,6 +37,7 @@ endif
 
 override_dh_auto_install-arch:
 	$(MAKE) install-core DESTDIR=$(CURDIR)/debian/bpfc $(MAKE_VARS)
+	$(MAKE) install-flowmon DESTDIR=$(CURDIR)/debian/bpfc-flowmon $(MAKE_VARS)
 	# How to build and install from source: not for an installed package.
 	rm -f debian/bpfc/usr/share/doc/bpfc/INSTALL.md
 

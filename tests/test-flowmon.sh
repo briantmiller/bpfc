@@ -28,7 +28,8 @@ fi
 
 T=$(mktemp -d /tmp/bpfc-flowmon.XXXXXX)
 trap 'umount "$T/bpf" 2>/dev/null; rm -rf "$T"; rm -f "$TESTS_FAILED_FILE"' EXIT
-EX="$TOP/programs/flowmon/examples/interfaces.d/%all%"
+SH="$TOP/programs/flowmon/share"
+SETUP="$TOP/programs/flowmon/bpfc-flowmon-setup"
 FLOWS=$TOP/programs/flowmon/bpfc-flows
 SEND="python3 $TOP/tests/flowmon-send.py"
 ENCSEND="python3 $TOP/tests/flowmon-encap-send.py"
@@ -38,14 +39,53 @@ python3 "$TOP/tests/flowmon-send.py" --lo-up || { test_fail "flowmon (cannot bri
 mkdir -p "$T/bpf" && mount -t bpf bpf "$T/bpf" || { test_fail "flowmon (cannot mount bpffs)"; tests_exit; }
 
 for d in ingress egress; do
-	check "flowmon $d program loads on lo" eval '"$BPFC" -m "$T/bpf" -L "$INC" -i lo -d $d -p 10 -f "$EX/$d/10.bpfc" >"$T/$d.log" 2>&1'
+	check "flowmon $d program loads on lo" eval '"$BPFC" -m "$T/bpf" -L "$INC" -i lo -d $d -p 10 -f "$SH/flowmon.bpfc" >"$T/$d.log" 2>&1'
 done
 check "flowmon egress uses the egress maps" test -e "$T/bpf/FM_TSEQ_E"
-check "flowmon map sizes follow FM_FLOWS"       eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -s FM_FLOWS=64 -f "$EX/ingress/10.bpfc" 2>&1 | grep -q "FM_LAST'"'"' is pinned with 10000 entries, declared with 64" && "$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -s FM_FLOWS=64 -f "$EX/ingress/10.bpfc" 2>&1 | grep -q "FM_TSEQ_I'"'"' is pinned with 20000 entries, declared with 128"'
+check "flowmon map sizes follow FM_FLOWS"       eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -s FM_FLOWS=64 -f "$SH/flowmon.bpfc" 2>&1 | grep -q "FM_LAST'"'"' is pinned with 10000 entries, declared with 64" && "$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -s FM_FLOWS=64 -f "$SH/flowmon.bpfc" 2>&1 | grep -q "FM_TSEQ_I'"'"' is pinned with 20000 entries, declared with 128"'
 check "flowmon uses 18 maps per hook" eval '[ "$(ls "$T/bpf" | grep -c "^FM_.*_I$")" -eq 12 ] && [ "$(ls "$T/bpf" | grep -c "^FM_[A-Z]*$")" -eq 6 ]'
-check "flowmon without decapsulation verifies"  eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -s FM_DECAP=0 -f "$EX/ingress/10.bpfc" >/dev/null 2>&1'
-check "flowmon at the deepest walk verifies"    eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -s ENCAP_DEPTH=12 -f "$EX/ingress/10.bpfc" >/dev/null 2>&1'
-check "flowmon on a PPP device verifies"        eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -s HOOK=ingress -s L3OFF=0 -s IFTYPE=512 -s IFKIND=ppp -f "$EX/ingress/10.bpfc" >/dev/null 2>&1'
+check "flowmon without decapsulation verifies"  eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -s FM_DECAP=0 -f "$SH/flowmon.bpfc" >/dev/null 2>&1'
+check "flowmon at the deepest walk verifies"    eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -s ENCAP_DEPTH=12 -f "$SH/flowmon.bpfc" >/dev/null 2>&1'
+check "flowmon on a PPP device verifies"        eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -s HOOK=ingress -s L3OFF=0 -s IFTYPE=512 -s IFKIND=ppp -f "$SH/flowmon.bpfc" >/dev/null 2>&1'
+
+# bpfc-flowmon-setup (with dash, as on a small system): the files it writes
+# into interfaces.d, their settings, and what it refuses or reports.
+C=$T/cfg
+setup() { dash "$SETUP" --config-dir "$C" --no-reload "$@"; }
+v_ok() { "$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -d "$2" -f "$C/$1" >"$T/v.log" 2>&1 || { sed 's/^/    /' "$T/v.log"; return 1; }; }
+check "setup: install writes flowmon and flowmon-dns for both hooks" eval 'setup install >"$T/s.log" 2>&1 &&
+	for f in ingress/10 egress/10 ingress/20 egress/20; do test -f "$C/%all%/$f.bpfc" || exit 1; done'
+check "setup: the files include the programs"      eval 'grep -qx "include $SH/flowmon.bpfc;" "$C/%all%/ingress/10.bpfc" && grep -qx "include $SH/flowmon-dns.bpfc;" "$C/%all%/egress/20.bpfc"'
+for f in ingress/10 egress/10 ingress/20 egress/20; do
+	check "setup: %all%/$f.bpfc verifies"          v_ok "%all%/$f.bpfc" "${f%/*}"
+done
+check "setup: settings go to the program they belong to" eval 'setup install --set FM_FLOWS=64 --set DNS_MATCH=0 --set ENCAP_DEPTH=6 >/dev/null 2>&1 &&
+	grep -qx "const FM_FLOWS 64;" "$C/%all%/ingress/10.bpfc" && ! grep -q DNS_MATCH "$C/%all%/ingress/10.bpfc" &&
+	grep -qx "const DNS_MATCH 0;" "$C/%all%/egress/20.bpfc" && ! grep -q FM_FLOWS "$C/%all%/egress/20.bpfc" &&
+	grep -qx "const ENCAP_DEPTH 6;" "$C/%all%/ingress/10.bpfc" && grep -qx "const ENCAP_DEPTH 6;" "$C/%all%/ingress/20.bpfc"'
+check "setup: a setting reaches the program"       eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -d ingress -f "$C/%all%/ingress/10.bpfc" 2>&1 | grep -q "FM_LAST'"'"' is pinned with 10000 entries, declared with 64"'
+check "setup: settings kept by a later install"    eval 'setup install >/dev/null 2>&1 && grep -qx "const FM_FLOWS 64;" "$C/%all%/egress/10.bpfc"'
+check "setup: --unset and --reset"                 eval 'setup install --unset FM_FLOWS >/dev/null 2>&1 && ! grep -q FM_FLOWS "$C/%all%/egress/10.bpfc" && grep -q ENCAP_DEPTH "$C/%all%/egress/10.bpfc" &&
+	setup install --reset >/dev/null 2>&1 && ! grep -q "^const" "$C/%all%/egress/10.bpfc" "$C/%all%/ingress/20.bpfc"'
+check "setup: a bad setting is refused"            eval '! setup install --set "FM_FLOWS=1;drop" >/dev/null 2>&1 && ! setup install --set fm=1 >/dev/null 2>&1 && ! grep -q drop "$C/%all%/ingress/10.bpfc"'
+check "setup: an unknown setting is a warning"     eval 'setup install --set ZZ_X=1 2>&1 | grep -q "ZZ_X is not a flowmon setting" && setup install --reset >/dev/null 2>&1'
+check "setup: --dry-run changes nothing"           eval 'cp -a "$C" "$T/cfg0" && setup install eth9 --set FM_FLOWS=5 --dry-run | grep -q "would write $C/eth9/ingress/10.bpfc" && diff -r "$C" "$T/cfg0" >/dev/null'
+mkdir -p "$C/eth1/ingress" "$C/eth2/egress"
+echo "match ip; pass" > "$C/eth1/ingress/10.bpfc"; : > "$C/eth2/egress/20.bpfc"
+check "setup: reports programs that take precedence" eval 'setup install 2>&1 | grep -q "eth1/ingress/10.bpfc runs instead of flowmon there" && setup status 2>&1 | grep -q "eth2/egress/20.bpfc is empty: no program at 20 there"'
+check "setup: another program at the index is refused" eval '! setup install eth1 >"$T/s.log" 2>&1 && grep -q "eth1/ingress/10.bpfc is another program at index 10" "$T/s.log" && grep -qx "match ip; pass" "$C/eth1/ingress/10.bpfc"'
+check "setup: --force sets it aside, remove puts it back" eval 'setup install eth1 --force --no-dns >/dev/null 2>&1 &&
+	grep -q "^# Managed by bpfc-flowmon-setup" "$C/eth1/ingress/10.bpfc" && test -f "$C/eth1/ingress/.10.bpfc.replaced" &&
+	setup remove eth1 >/dev/null 2>&1 && grep -qx "match ip; pass" "$C/eth1/ingress/10.bpfc" && ! test -e "$C/eth1/egress"'
+check "setup: --index, and --no-dns removes flowmon-dns" eval 'setup install eth3 --index 50 >/dev/null 2>&1 && test -f "$C/eth3/ingress/50.bpfc" && test -f "$C/eth3/egress/60.bpfc" &&
+	setup install eth3 --index 50 --no-dns >/dev/null 2>&1 && ! test -e "$C/eth3/egress/60.bpfc" && test -f "$C/eth3/egress/50.bpfc"'
+check "setup: %kind% target"                       eval 'setup install %vlan% --no-dns >/dev/null 2>&1 && v_ok "%vlan%/egress/10.bpfc" egress'
+check "setup: status lists targets and settings"   eval 'setup install eth3 --index 50 --no-dns --set FM_FLOWS=99 >/dev/null 2>&1 && setup status > "$T/st" 2>/dev/null &&
+	grep -q "%all% *ingress *10 *flowmon " "$T/st" && grep -q "eth3 *egress *50 *flowmon *FM_FLOWS=99" "$T/st"'
+check "setup: remove TARGET leaves the others"     eval 'setup remove eth3 >/dev/null 2>&1 && ! test -e "$C/eth3" && test -f "$C/%all%/ingress/10.bpfc"'
+check "setup: remove without target removes them all" eval 'setup remove >/dev/null 2>&1 && ! test -e "$C/%all%" && ! test -e "$C/%vlan%" && test -f "$C/eth1/ingress/10.bpfc" && test -f "$C/eth2/egress/20.bpfc" &&
+	setup remove | grep -q "nothing to remove"'
+check "setup: bad arguments"                       eval '! setup install ../x >/dev/null 2>&1 && ! setup install --index x >/dev/null 2>&1 && ! setup >/dev/null 2>&1 && ! setup status eth0 >/dev/null 2>&1 && setup --help | grep -q "Usage: bpfc-flowmon-setup"'
 
 flows() { BPFC_BIN=$BPFC "$FLOWS" -m "$T/bpf" --state "$T/state" --active 0 "$@"; }
 # field <flow src> <sport> <field>: the field of that flow in --json output
@@ -197,10 +237,10 @@ DNSSEND="python3 $TOP/tests/flowmon-dns-send.py"
 check "flowmon names: no DNS maps, --dns warns"  eval 'flows --dns 2>&1 >/dev/null | grep -q "flowmon-dns (20.bpfc) is not loaded"'
 check "flowmon names: JSON names null without DNS" eval 'flows --json | grep -q "\"dst_name\": null"'
 for d in ingress egress; do
-	check "flowmon-dns $d program loads on lo" eval '"$BPFC" -m "$T/bpf" -L "$INC" -i lo -d $d -p 20 -f "$EX/$d/20.bpfc" >"$T/dns-$d.log" 2>&1'
+	check "flowmon-dns $d program loads on lo" eval '"$BPFC" -m "$T/bpf" -L "$INC" -i lo -d $d -p 20 -f "$SH/flowmon-dns.bpfc" >"$T/dns-$d.log" 2>&1'
 done
-check "flowmon-dns without query matching verifies" eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -s DNS_MATCH=0 -f "$EX/ingress/20.bpfc" >/dev/null 2>&1'
-check "flowmon-dns at the deepest walk verifies"    eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -s ENCAP_DEPTH=12 -f "$EX/ingress/20.bpfc" >/dev/null 2>&1'
+check "flowmon-dns without query matching verifies" eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -s DNS_MATCH=0 -f "$SH/flowmon-dns.bpfc" >/dev/null 2>&1'
+check "flowmon-dns at the deepest walk verifies"    eval '"$BPFC" -L "$INC" -m "$T/bpf" -T -i lo -s ENCAP_DEPTH=12 -f "$SH/flowmon-dns.bpfc" >/dev/null 2>&1'
 $DNSSEND dns; $DNSSEND flows
 sleep 0.2
 flows --json > "$T/dns.json"

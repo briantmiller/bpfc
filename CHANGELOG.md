@@ -111,6 +111,24 @@ any that fail or warn. A program that no longer compiles keeps running its
 - `encap.bpfc` (in `/etc/bpfc/include`): `encap-ip4 OFF ENC` finds the
   innermost IPv4 header behind any stack of common layer 2-4
   encapsulations and records the stack, for any program to use.
+- New package `bpfc-flowmon` (architecture-specific): flowmon, flowmon-dns,
+  `encap.bpfc` and `bpfc-flows` leave `bpfc-programs`, which recommends it. The programs are installed in
+  `/usr/share/bpfc/flowmon/`, and the new `bpfc-flowmon-setup` (POSIX sh)
+  installs them for bpfcd: `install [TARGET...]` (an interface, `%all%` or
+  `%<kind>%`) writes files in interfaces.d that hold the settings
+  (`--set FM_FLOWS=50000`) and include the programs, so an upgrade updates
+  the programs and keeps the settings; `remove` and `status`. It won't
+  replace another program at its index without `--force` (and `remove`
+  puts that one back), and reports programs that take precedence.
+  `make install-flowmon`; the Makefile's `SEPARATE_PROGRAMS` gives a
+  program a package of its own, and `programs/<name>/share/` goes to
+  `/usr/share/bpfc/<name>/`.
+- flowmon's and encap.bpfc's settings are defaults (`when !defined`), so a
+  const defined before the include sets them.
+- portscan-guard's examples moved from index 10 to 30: at 10 an
+  interface's guard took flowmon's place there (an interface's own file
+  wins over `%all%`). Installed copies keep working at 10; move them to 30
+  to run both.
 - flowmon: the TOS byte and the ICMP type are no longer part of a flow, so
   both directions of a connection with different DSCP, and a ping's
   requests and replies, are one flow (pings are told apart by their

@@ -464,13 +464,13 @@ bpfcctl -n pod1
 
 ## Included programs
 
-These are complete applications built on bpfc. They come in the optional `bpfc-programs` package (`dnf install bpfc-programs`; `make install` installs them too, or `make install-programs` alone), one folder per program under `programs/` in the source. Most have a generator, which writes `.bpfc` files into `/etc/bpfc/interfaces.d` for bpfcd to install, and a status tool that reads the program's maps. The tools are bash scripts and also run in place from a source tree. They're listed here from the simplest to the most involved.
+These are complete applications built on bpfc. They come in the optional `bpfc-programs` package (`dnf install bpfc-programs`; `make install` installs them too, or `make install-programs` alone), one folder per program under `programs/` in the source. flowmon has a package of its own, `bpfc-flowmon` (`make install-flowmon`). Most have a generator, which writes `.bpfc` files into `/etc/bpfc/interfaces.d` for bpfcd to install, and a status tool that reads the program's maps. The tools are bash scripts and also run in place from a source tree. They're listed here from the simplest to the most involved.
 
 | Program | What it does | Tools |
 | :--- | :--- | :--- |
 | [dedup](#duplicate-packet-removal-dedup) | Drops duplicate IPv4 packets, e.g. on 1+1 redundant paths | `bpfc-dedup` |
 | [linkcap](#per-neighbor-loss-and-capacity-linkcap) | Loss, delay and capacity per neighbor, from packet accounting | `bpfc-linkcap-gen`, `bpfc-linkcap-status` |
-| [flowmon](#flow-monitor-flowmon) | Per-flow traffic, and TCP retransmissions and loss | `bpfc-flows` |
+| [flowmon](#flow-monitor-flowmon) | Per-flow traffic, TCP retransmissions and loss, encapsulations and DNS names (package `bpfc-flowmon`) | `bpfc-flowmon-setup`, `bpfc-flows` |
 | [portscan-guard](#port-scan-guard-portscan-guard) | Detects and blocks port scans | `bpfc-portscanctl` |
 | [ecmp](#bandwidth-aware-ecmp-ecmp) | Balances flows over multipath routes by measured load | `bpfc-ecmp-gen`, `bpfc-ecmp-status` |
 | [dataplane](#fec-arq-and-in-band-telemetry-dataplane-dataplane) | FEC, retransmission and telemetry for lossy point-to-point links | `bpfc-dataplane-gen`, `bpfc-dataplane-status` |
@@ -509,13 +509,17 @@ See [programs/linkcap/DESIGN.md](programs/linkcap/DESIGN.md) for the frames, the
 
 A TC program for both hooks of every interface that records each IPv4 flow: bytes and packets in each direction, first and last seen, the interfaces and MACs it used, its VLAN and DSCP. For TCP it also tells retransmissions (data that already passed this point: loss downstream, or spurious) from loss (holes in the sequence space: loss upstream), and doesn't count reordering within `FM_REORDER_MS` (default 10 ms) as loss. `bpfc-flows` shows the flows like `top`, with rates since the previous sample.
 
-The flow is the innermost IPv4 header, behind any stack of VLAN tags, PPPoE (RFC 5578 in-band credits included), PPP, MPLS and pseudowires, GRE (PPTP and ERSPAN too), VXLAN, Geneve, IP-in-IP, L2TPv2, GTP-U and MPLS- or GRE-in-UDP, over IPv4 or IPv6. The ENCAP column lists the layers in front of it, outermost first: `pppoe`, `vlan/pppoe`, `pppoe/gre`, `gre/eth/vlan`, `mpls/pw`, `udp/mpls`. The same inner flow in two encapsulations is two flows. `-s FM_DECAP=0` counts outer headers only, as before.
+The flow is the innermost IPv4 header, behind any stack of VLAN tags, PPPoE (RFC 5578 in-band credits included), PPP, MPLS and pseudowires, GRE (PPTP and ERSPAN too), VXLAN, Geneve, IP-in-IP, L2TPv2, GTP-U and MPLS- or GRE-in-UDP, over IPv4 or IPv6. The ENCAP column lists the layers in front of it, outermost first: `pppoe`, `vlan/pppoe`, `pppoe/gre`, `gre/eth/vlan`, `mpls/pw`, `udp/mpls`. The same inner flow in two encapsulations is two flows. `--set FM_DECAP=0` counts outer headers only, as before.
 
 Both directions of a connection are one flow even when they carry different DSCP, and a ping's requests and replies are one flow (one per ping identifier): PORT/TYPE shows `sport/dport`, or the ICMP type each way (`8/0`), and DSCP shows each direction's last value (`EF/0`) when they differ. The parser is `encap.bpfc` in `/etc/bpfc/include` (its comments list each layer and its limits), and other programs can use its `encap-ip4` macro.
 
+flowmon is in its own package, `bpfc-flowmon`. `bpfc-flowmon-setup` installs it for bpfcd: on every interface (`%all%`), on a kind of interface (`%vlan%`) or on chosen ones, both hooks, flowmon at index 10 and flowmon-dns at 20. The files it writes in `/etc/bpfc/interfaces.d` hold only the settings and include the programs in `/usr/share/bpfc/flowmon/`, so a package upgrade updates the programs and keeps your settings. It refuses to replace another program at the same index unless you pass `--force` (which sets it aside, and `remove` puts it back), and it reports programs in more specific folders that would run in flowmon's place.
+
 ```bash
-cp -r /usr/share/doc/bpfc-programs/flowmon/examples/interfaces.d/%all% /etc/bpfc/interfaces.d/
-systemctl reload bpfcd
+bpfc-flowmon-setup install                   # every interface, with DNS names; reloads bpfcd
+bpfc-flowmon-setup install eth0 eth1 --no-dns --set FM_FLOWS=50000
+bpfc-flowmon-setup status                    # targets, settings, and what overrides them
+bpfc-flowmon-setup remove                    # everything it installed
 bpfc-flows                                   # flows seen in the last 60 s, busiest first
 bpfc-flows -w 2 --limit 20                   # refresh every 2 s
 bpfc-flows -t --filter proto=tcp --sort retrans-pct    # TCP retransmission and loss columns
@@ -527,7 +531,7 @@ bpfc-flows --dns                             # DNS names instead of addresses
 bpfc-flows --dns-details --filter name=example.com
 ```
 
-**DNS names (flowmon-dns).** `20.bpfc` in the same folder reads DNS on port 53 (UDP and TCP, inside any encapsulation flowmon knows) and records, for each A record's address, the name that was asked for and the canonical name at the end of the CNAME chain. A response counts only when the host saw its query (same ID, client address and port, server) within 5 s; `-s DNS_MATCH=0` drops that check for a tap that sees one direction. The most recent answer for an address wins. `bpfc-flows --dns` shows the name asked for in SRC and DST (the address where there is none), `--dns-details` adds the canonical name in parentheses, and `--json`/`--csv` always carry `src_name`, `dst_name`, `src_cname` and `dst_cname`. Leave `20.bpfc` out of the copy to run flowmon without it. Settings: `DNS_ENTRIES` (responses kept, default 8192, 512 bytes each), `DNS_HOSTS` (addresses, 16384), `DNS_WAIT_MS` (5000), `DNS_ANSWERS` (answer records read per response, 8). The program's comments describe its maps and limits.
+**DNS names (flowmon-dns).** flowmon-dns, at index 20, reads DNS on port 53 (UDP and TCP, inside any encapsulation flowmon knows) and records, for each A record's address, the name that was asked for and the canonical name at the end of the CNAME chain. A response counts only when the host saw its query (same ID, client address and port, server) within 5 s; `--set DNS_MATCH=0` drops that check for a tap that sees one direction. The most recent answer for an address wins. `bpfc-flows --dns` shows the name asked for in SRC and DST (the address where there is none), `--dns-details` adds the canonical name in parentheses, and `--json`/`--csv` always carry `src_name`, `dst_name`, `src_cname` and `dst_cname`. `bpfc-flowmon-setup install --no-dns` runs flowmon without it. Settings (`--set NAME=VALUE`): `DNS_ENTRIES` (responses kept, default 8192, 512 bytes each), `DNS_HOSTS` (addresses, 16384), `DNS_WAIT_MS` (5000), `DNS_ANSWERS` (answer records read per response, 8). The program's comments describe its maps and limits.
 
 `bpfc-flows --help` lists the sort keys and filters. The [bpfcctl](#bpfcctl) output above shows flowmon installed from `%all%`.
 
@@ -537,10 +541,12 @@ Detects IPv4 TCP and UDP port scans. Each source's distinct `{protocol, destinat
 
 A source is one address by default. `set prefix 24` makes it every address of the same /24: a scan spread over many addresses of a range adds up to one score, and the whole range is blocked. Many hosts of a range reaching the same port (clients behind a NAT pool) count that port once. A shorter prefix adds up more legitimate hosts too, so raise the threshold with it.
 
+The guard runs at index 30, after flowmon (10 and 20), so flowmon still counts the scans the guard drops.
+
 ```bash
 D=/usr/share/doc/bpfc-programs/portscan-guard/examples/interfaces.d/eth0
-cp $D/ingress/10.bpfc /etc/bpfc/interfaces.d/eth0/ingress/10.bpfc
-cp $D/egress/10.bpfc  /etc/bpfc/interfaces.d/eth0/egress/10.bpfc   # trusts UDP replies (DNS, NTP)
+cp $D/ingress/30.bpfc /etc/bpfc/interfaces.d/eth0/ingress/30.bpfc
+cp $D/egress/30.bpfc  /etc/bpfc/interfaces.d/eth0/egress/30.bpfc   # trusts UDP replies (DNS, NTP)
 systemctl reload bpfcd
 bpfc-portscanctl status                     # sources, scores, recent services, block times
 bpfc-portscanctl set threshold 20

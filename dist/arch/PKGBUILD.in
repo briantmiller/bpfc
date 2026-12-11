@@ -1,9 +1,9 @@
-# Generated into archbuild/PKGBUILD by `make arch`: @VERSION@ and
-# @PROGRAMS_BACKUP@ come from the Makefile, and `make arch` fills in
+# Generated into archbuild/PKGBUILD by `make arch`: @VERSION@,
+# @PROGRAMS_BACKUP@ and @FLOWMON_BACKUP@ come from the Makefile, and `make arch` fills in
 # sha256sums.
 # Maintainer: bpfc maintainers <brun064@gmail.com>
 pkgbase=bpfc
-pkgname=(bpfc bpfc-container bpfc-programs)
+pkgname=(bpfc bpfc-container bpfc-programs bpfc-flowmon)
 pkgver=@VERSION@
 pkgrel=1
 pkgdesc="eBPF compiler for TC and XDP packet programs, with a daemon to keep them attached"
@@ -22,6 +22,7 @@ _make_vars=(
 	LIBEXECDIR=/usr/libexec LOCALSTATEDIR=/var/lib
 	DOCDIR=/usr/share/doc/bpfc CONTAINER_DOCDIR=/usr/share/doc/bpfc-container
 	PROGRAMS_DOCDIR=/usr/share/doc/bpfc-programs
+	FLOWMON_DOCDIR=/usr/share/doc/bpfc-flowmon
 )
 
 build() {
@@ -38,7 +39,8 @@ check() {
 
 package_bpfc() {
 	depends=(glibc)
-	optdepends=('bpfc-programs: dataplane, ECMP, flow and link monitoring programs')
+	optdepends=('bpfc-programs: dataplane, ECMP, link monitoring programs'
+	            'bpfc-flowmon: flow monitoring')
 	backup=(etc/bpfc/bpfc.conf)
 	install=bpfc.install
 	cd "$pkgbase-$pkgver"
@@ -57,12 +59,21 @@ package_bpfc-container() {
 }
 
 package_bpfc-programs() {
-	pkgdesc="Programs built on bpfc: dataplane, ECMP, flow and link monitoring, dedup, port-scan guard"
+	pkgdesc="Programs built on bpfc: dataplane, ECMP, link monitoring, dedup, port-scan guard"
 	arch=(any)
 	depends=("bpfc=$pkgver-$pkgrel" bash gawk coreutils)
 	backup=(@PROGRAMS_BACKUP@)
 	install=bpfc-programs.install
 	cd "$pkgbase-$pkgver"
-	# Everything under programs/, whatever it holds (see the Makefile).
+	# Everything under programs/ but flowmon (see the Makefile).
 	make install-programs DESTDIR="$pkgdir" "${_make_vars[@]}"
+}
+
+package_bpfc-flowmon() {
+	pkgdesc="Flow monitoring on bpfc: per-flow traffic, TCP loss, encapsulations and DNS names"
+	depends=("bpfc=$pkgver-$pkgrel" bash coreutils)
+	backup=(@FLOWMON_BACKUP@)
+	install=bpfc-flowmon.install
+	cd "$pkgbase-$pkgver"
+	make install-flowmon DESTDIR="$pkgdir" "${_make_vars[@]}"
 }

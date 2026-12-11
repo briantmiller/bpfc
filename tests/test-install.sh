@@ -34,10 +34,18 @@ for f in bpfc bpfcd bpfcctl bpfcd-entrypoint; do
 done
 
 # What programs/ holds, by the Makefile's rules: executables, profiles,
-# *.md and examples/ of each programs/<name>/.
-PROGRAMS=; PROG_TOOLS=; PROG_PROFILES=; PROG_DOCS=
+# *.md and examples/ of each programs/<name>/. The Makefile's
+# SEPARATE_PROGRAMS (flowmon) have packages of their own (bpfc-<name>) and
+# are checked apart.
+SEPARATE=$(sed -n 's/^SEPARATE_PROGRAMS *= *//p' Makefile)
+PROGRAMS=; PROG_TOOLS=; PROG_PROFILES=; PROG_DOCS=; SEP_TOOLS=
 for d in programs/*/; do
-	d=${d%/}; n=${d#programs/}; PROGRAMS="$PROGRAMS $n"
+	d=${d%/}; n=${d#programs/}
+	case " $SEPARATE " in *" $n "*)
+		for f in "$d"/*; do [ -f "$f" ] && [ -x "$f" ] && SEP_TOOLS="$SEP_TOOLS ${f##*/}"; done
+		continue ;;
+	esac
+	PROGRAMS="$PROGRAMS $n"
 	for f in "$d"/*; do
 		[ -f "$f" ] || continue
 		case $f in *.md) PROG_DOCS="$PROG_DOCS $n/${f##*/}"; continue ;; esac
@@ -50,10 +58,14 @@ done
 for n in dataplane ecmp flowmon linkcap; do
 	check "programs/$n is there" test -d "programs/$n"
 done
-for f in bpfc-dataplane-gen bpfc-dataplane-status bpfc-ecmp-gen bpfc-ecmp-status bpfc-flows bpfc-linkcap-gen bpfc-linkcap-status; do
+check "flowmon is a separate program" eval 'case " $SEPARATE " in *" flowmon "*) true ;; *) false ;; esac'
+for f in bpfc-dataplane-gen bpfc-dataplane-status bpfc-ecmp-gen bpfc-ecmp-status bpfc-linkcap-gen bpfc-linkcap-status; do
 	check "programs/ has the tool $f" eval 'case " $PROG_TOOLS " in *" $f "*) true ;; *) false ;; esac'
 done
-for f in $PROG_TOOLS; do
+for f in bpfc-flows bpfc-flowmon-setup; do
+	check "programs/flowmon has the tool $f" eval 'case " $SEP_TOOLS " in *" $f "*) true ;; *) false ;; esac'
+done
+for f in $PROG_TOOLS $SEP_TOOLS; do
 	check "installed /usr/sbin/$f, executable" test -x "$R/usr/sbin/$f"
 done
 for n in $PROGRAMS; do
@@ -73,6 +85,23 @@ for n in $PROGRAMS; do
 	check "programs/$n/examples in the bpfc-programs docs, complete" eval \
 		'[ "$(cd "programs/$n" && find examples -type f | sort)" = "$(cd "$R/usr/share/doc/bpfc-programs/$n" && find examples -type f | sort)" ]'
 done
+# bpfc-flowmon: its programs in /usr/share/bpfc/flowmon, its examples straight
+# in its own docs, its include file, nothing of it in bpfc-programs.
+check "flowmon's programs in /usr/share/bpfc/flowmon" eval \
+	'[ "$(cd programs/flowmon/share && ls)" = "$(cd "$R/usr/share/bpfc/flowmon" && ls)" ]'
+check "flowmon's examples in the bpfc-flowmon docs, complete" eval \
+	'[ "$(cd programs/flowmon && find examples -type f | sort)" = "$(cd "$R/usr/share/doc/bpfc-flowmon" && find examples -type f | sort)" ]'
+check "flowmon's include file in /etc/bpfc/include" test -f "$R/etc/bpfc/include/encap.bpfc"
+check "nothing of flowmon in the bpfc-programs docs" eval '! test -e "$R/usr/share/doc/bpfc-programs/flowmon"'
+check "installed bpfc-flowmon-setup uses the installed programs" grep -q '^DATA=/usr/share/bpfc/flowmon/$' "$R/usr/sbin/bpfc-flowmon-setup"
+make -s install-flowmon DESTDIR="$T/fm" FLOWMON_FILELIST="$T/fm.files" PROGRAMS_FILELIST="$T/fm-other.files" >/dev/null 2>&1
+check "install-flowmon: flowmon only, and its file list" eval \
+	'test -x "$T/fm/usr/sbin/bpfc-flows" && ! test -e "$T/fm/usr/sbin/bpfc-dedup" &&
+	 [ "$(sort "$T/fm.files" | tr "\n" " ")" = "%config(noreplace) /etc/bpfc/include/encap.bpfc /usr/sbin/bpfc-flowmon-setup /usr/sbin/bpfc-flows /usr/share/bpfc/flowmon/ " ] &&
+	 ! test -s "$T/fm-other.files"'
+make -s install-flowmon DESTDIR="$T/fm-alt" DATADIR=/opt/bpfc/share >/dev/null 2>&1
+check "install-flowmon: setup told where DATADIR put the programs" eval \
+	'grep -q "^DATA=/opt/bpfc/share/bpfc/flowmon/$" "$T/fm-alt/usr/sbin/bpfc-flowmon-setup" && test -f "$T/fm-alt/opt/bpfc/share/bpfc/flowmon/flowmon.bpfc"'
 
 # A program added to programs/ is installed without touching the Makefile.
 mkdir -p "$T/src" && tar -cf - --exclude=rpmbuild --exclude='bpfc-*.tar.gz' . | tar -xf - -C "$T/src"
@@ -102,15 +131,25 @@ check "new program: told where DATADIR put its files" \
 # Upgrading bpfc or bpfc-programs runs bpfcctl check --once (generated
 # programs regenerated, every program recompiled, failures listed), in every
 # package format.
-for f in dist/bpfc.spec.in debian/bpfc.postinst debian/bpfc-programs.postinst dist/alpine/bpfc.post-upgrade \
-         dist/alpine/bpfc-programs.post-upgrade dist/arch/bpfc.install dist/arch/bpfc-programs.install \
+for f in dist/bpfc.spec.in debian/bpfc.postinst debian/bpfc-programs.postinst debian/bpfc-flowmon.postinst \
+         dist/alpine/bpfc.post-upgrade dist/alpine/bpfc-programs.post-upgrade dist/alpine/bpfc-flowmon.post-upgrade \
+         dist/arch/bpfc.install dist/arch/bpfc-programs.install dist/arch/bpfc-flowmon.install \
          dist/openwrt/bpfc/Makefile; do
 	check "upgrade hook runs bpfcctl check --once: $f" grep -q 'bpfcctl check --once' "$f"
 done
-check "RPM: check in %posttrans of bpfc and bpfc-programs" eval \
-	'[ "$(grep -c "^%posttrans" dist/bpfc.spec.in)" = 2 ]'
-check "OpenWrt: both packages have the hook" eval \
-	'[ "$(grep -c "bpfcctl check --once" dist/openwrt/bpfc/Makefile)" = 2 ]'
+check "RPM: check in %posttrans of bpfc, bpfc-programs and bpfc-flowmon" eval \
+	'[ "$(grep -c "^%posttrans" dist/bpfc.spec.in)" = 3 ]'
+check "OpenWrt: the three packages have the hook" eval \
+	'[ "$(grep -c "bpfcctl check --once" dist/openwrt/bpfc/Makefile)" = 3 ]'
+check "the bpfc-flowmon hooks are wired in" eval \
+	'grep -q "\$pkgname-flowmon.post-upgrade" dist/alpine/APKBUILD.in && grep -q "install=bpfc-flowmon.install" dist/arch/PKGBUILD.in &&
+	 grep -q "dist/arch/bpfc-flowmon.install" Makefile && grep -q "dist/alpine/bpfc-flowmon.post-upgrade" Makefile'
+check "bpfc-flowmon is architecture-specific everywhere" eval \
+	'grep -q "^	\$pkgname-flowmon:flowmon\$" dist/alpine/APKBUILD.in &&
+	 sed -n "/^package_bpfc-flowmon/,/^}/p" dist/arch/PKGBUILD.in | grep -vq "arch=(any)" &&
+	 ! sed -n "/^%package flowmon/,/^%description/p" dist/bpfc.spec.in | grep -q BuildArch &&
+	 sed -n "/^Package: bpfc-flowmon/,/^Description/p" debian/control | grep -qx "Architecture: linux-any" &&
+	 ! sed -n "/^define Package\/bpfc-flowmon\$/,/^endef/p" dist/openwrt/bpfc/Makefile | grep -q PKGARCH'
 check "the Alpine and Arch hooks are wired in" eval \
 	'grep -q "bpfc.post-upgrade bpfc-programs.post-upgrade\|\$pkgname.post-upgrade \$pkgname-programs.post-upgrade" dist/alpine/APKBUILD.in && grep -q "install=bpfc-programs.install" dist/arch/PKGBUILD.in && grep -q "install=bpfc.install" dist/arch/PKGBUILD.in && grep -q "dist/arch/bpfc.install dist/arch/bpfc-programs.install" Makefile && grep -q "dist/alpine/bpfc.post-upgrade" Makefile && grep -q "dist/alpine/bpfc-programs.post-upgrade" Makefile'
 check "REST program directories /var/lib/bpfc/interfaces.d and netns" eval \
@@ -196,6 +235,19 @@ else
 			'grep -q "^bpfc-scripts < " "$T/obsoletes" && grep -q "^bpfc-scripts = " "$T/provides"'
 		check "bpfc-programs requires bpfc of the same build, bash and gawk" eval \
 			'grep -qx "bpfc = $(rpm -qp --qf "%{VERSION}-%{RELEASE}" "$rpmf")" "$T/requires" && grep -qx bash "$T/requires" && grep -qx gawk "$T/requires"'
+		fmf=$(find "$T/rpmbuild/RPMS" -name 'bpfc-flowmon-[0-9]*.rpm' ! -name '*.noarch.rpm' | head -1)
+		check "bpfc-flowmon is an architecture-specific package" test -n "$fmf"
+		rpm -qlp "$fmf" > "$T/fm-rpm" 2>/dev/null
+		for f in $SEP_TOOLS; do
+			check "bpfc-flowmon has /usr/sbin/$f, bpfc-programs not" eval 'grep -qx "/usr/sbin/$f" "$T/fm-rpm" && ! grep -qx "/usr/sbin/$f" "$T/files"'
+		done
+		check "bpfc-flowmon has its programs, docs and include file" eval \
+			'grep -qx /usr/share/bpfc/flowmon/flowmon.bpfc "$T/fm-rpm" && grep -qx /usr/share/bpfc/flowmon/flowmon-dns.bpfc "$T/fm-rpm" &&
+			 grep -qx "/usr/share/doc/bpfc-flowmon/examples/interfaces.d/%all%/ingress/10.bpfc" "$T/fm-rpm" && grep -qx /etc/bpfc/include/encap.bpfc "$T/fm-rpm"'
+		check "bpfc-programs has nothing of flowmon" eval '! grep -q flowmon "$T/files" && ! grep -qx /etc/bpfc/include/encap.bpfc "$T/files"'
+		check "bpfc-flowmon requires bpfc of the same build, conflicts with an older bpfc-programs" eval \
+			'rpm -qRp "$fmf" 2>/dev/null | grep -qx "bpfc = $(rpm -qp --qf "%{VERSION}-%{RELEASE}" "$rpmf")" && rpm -qp --conflicts "$fmf" 2>/dev/null | grep -q "^bpfc-programs < "'
+		check "bpfc-programs recommends bpfc-flowmon" eval 'rpm -qp --recommends "$srpmf" 2>/dev/null | grep -q "^bpfc-flowmon = "'
 	else
 		test_fail "make rpm"; tail -20 "$T/rpm.log" | sed 's/^/    /'
 	fi
@@ -259,6 +311,19 @@ else
 		ver=$(dpkg-deb -f "$core" Version)
 		check "deb: bpfc-programs requires bpfc of the same build and gawk" eval \
 			'dpkg-deb -f "$progs" Depends | grep -q "bpfc (>= $ver), bpfc (<< $ver.1~)" && dpkg-deb -f "$progs" Depends | grep -qw gawk'
+		fm=$(find "$T/debbuild" -maxdepth 1 -name 'bpfc-flowmon_*.deb' ! -name '*_all.deb' | head -1)
+		check "deb: bpfc-flowmon is architecture-specific" test -n "$fm"
+		dpkg-deb -c "$fm" | awk '{print substr($6, 2)}' > "$T/deb-fm"
+		for f in $SEP_TOOLS; do
+			check "deb: bpfc-flowmon has /usr/sbin/$f, bpfc-programs not" eval 'grep -qx "/usr/sbin/$f" "$T/deb-fm" && ! grep -qx "/usr/sbin/$f" "$T/deb-files"'
+		done
+		check "deb: bpfc-flowmon has its programs, uncompressed examples and include file" eval \
+			'grep -qx /usr/share/bpfc/flowmon/flowmon.bpfc "$T/deb-fm" && grep -qx "/usr/share/doc/bpfc-flowmon/examples/interfaces.d/%all%/egress/20.bpfc" "$T/deb-fm" &&
+			 grep -qx /etc/bpfc/include/encap.bpfc "$T/deb-fm" && ! grep -q flowmon "$T/deb-files"'
+		check "deb: bpfc-flowmon breaks and replaces an older bpfc-programs" eval \
+			'dpkg-deb -f "$fm" Breaks | grep -q "bpfc-programs (<< " && dpkg-deb -f "$fm" Replaces | grep -q "bpfc-programs (<< "'
+		dpkg-deb --ctrl-tarfile "$fm" | tar -xO ./conffiles > "$T/deb-fmconf" 2>/dev/null
+		check "deb: encap.bpfc is a conffile of bpfc-flowmon" grep -qx /etc/bpfc/include/encap.bpfc "$T/deb-fmconf"
 		check "deb: debian/changelog is at the Makefile's version" eval \
 			'[ "${ver%-*}" = "$(sed -n "s/^VERSION *?= *//p" Makefile)" ]'
 	else

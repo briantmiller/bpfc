@@ -1,0 +1,14 @@
+#!/bin/sh
+set -e
+
+#DEBHELPER#
+
+# Upgrade: bpfcctl check has bpfcd compile every program, flowmon's with its
+# new files, and lists those that failed or warned (a failed one keeps
+# running its previous version). --once: another package's hook may have
+# done it already in this upgrade.
+if [ "$1" = configure ] && [ -n "$2" ]; then
+    /usr/sbin/bpfcctl check --once || :
+fi
+
+exit 0

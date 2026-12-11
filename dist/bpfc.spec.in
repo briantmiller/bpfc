@@ -52,7 +52,7 @@ pinned maps and execs bpfcd in the foreground. Includes an example
 Containerfile and run instructions.
 
 %package programs
-Summary:        Programs built on bpfc: the FEC/ARQ dataplane, bandwidth-aware ECMP, flow monitoring
+Summary:        Programs built on bpfc: the FEC/ARQ dataplane, bandwidth-aware ECMP, link monitoring
 BuildArch:      noarch
 Requires:       %{name} = %{version}-%{release}
 # Was bpfc-scripts up to 0.1.1-6: an update replaces it.
@@ -61,6 +61,9 @@ Provides:       %{name}-scripts = %{version}-%{release}
 Requires:       bash
 Requires:       coreutils
 Requires:       gawk
+# flowmon was in this package before 0.2.0 and has a package of its own
+# now: an upgrade brings it in (dnf installs weak dependencies by default).
+Recommends:     %{name}-flowmon = %{version}-%{release}
 
 %description programs
 Everything in the source tree's programs/ folder: generators and tools that
@@ -80,7 +83,25 @@ turns it into loss, delivered rate, queueing delay and a capacity
 estimate per neighbor, for a shaper to poll. dedup-iface.bpfc and 
 dedup-global.bpfc (in /etc/bpfc/include) drop duplicate IPv4 packets per 
 interface or across interfaces, and bpfc-dedup shows their counters and 
-recent duplicates.
+recent duplicates. bpfc-portscanctl shows and controls portscan-guard,
+which detects and blocks port scans.
+
+%package flowmon
+Summary:        Flow monitoring on bpfc: per-flow traffic, TCP loss, encapsulations and DNS names
+Requires:       %{name} = %{version}-%{release}
+Requires:       bash
+Requires:       coreutils
+# Its files were in bpfc-programs before.
+Conflicts:      %{name}-programs < %{version}-%{release}
+
+%description flowmon
+flowmon is a TC program for both hooks of every interface that records each
+IPv4 flow: bytes and packets each way, interfaces, MACs, VLAN and DSCP, and
+for TCP retransmissions and loss. It reads flows inside VLAN, PPPoE, PPP,
+MPLS, GRE, VXLAN, Geneve, IP-in-IP, L2TP and GTP-U encapsulations, and
+flowmon-dns adds the DNS names of the addresses. bpfc-flowmon-setup installs
+them for bpfcd (every interface, or chosen ones, with their settings), and
+bpfc-flows shows the flows like top, as a table, JSON or CSV.
 
 %prep
 %autosetup
@@ -95,6 +116,7 @@ recent duplicates.
     DOCDIR=%{_docdir}/%{name} CONTAINER_DOCDIR=%{_docdir}/%{name}-container \
     PROGRAMS_DOCDIR=%{_docdir}/%{name}-programs \
     PROGRAMS_FILELIST=$PWD/programs.files \
+    FLOWMON_DOCDIR=%{_docdir}/%{name}-flowmon FLOWMON_FILELIST=$PWD/flowmon.files \
     UNITDIR=%{_unitdir} SYSCONFDIR=%{_sysconfdir} LIBEXECDIR=%{_libexecdir} \
     SYSUSERSDIR=%{_sysusersdir} LOCALSTATEDIR=%{_localstatedir}/lib
 
@@ -171,13 +193,32 @@ fi
 %{_sbindir}/bpfcctl check --once || :
 
 # programs.files, written by `make install-programs`: each program's tools
-# in sbin, its /etc/bpfc/<name>/profiles.d and its include files in
-# /etc/bpfc/include, whatever programs/ holds.
+# in sbin, its /usr/share/bpfc/<name>/, its /etc/bpfc/<name>/profiles.d and
+# its include files in /etc/bpfc/include, whatever programs/ holds.
 %files programs -f programs.files
-%{_datadir}/bpfc/
+%dir %{_datadir}/bpfc
 %{_docdir}/%{name}-programs/
 
+%posttrans flowmon
+# Upgrade: bpfcd recompiles flowmon's programs with the new files and lists
+# any that fail (--once: not again in this upgrade).
+%{_sbindir}/bpfcctl check --once || :
+
+# flowmon.files, written by `make install-flowmon`: the same rules for
+# programs/flowmon.
+%files flowmon -f flowmon.files
+%dir %{_datadir}/bpfc
+%{_docdir}/%{name}-flowmon/
+
 %changelog
+* Thu Dec 10 2026 bpfc maintainers <brun064@gmail.com> - @VERSION@-@RELEASE@
+- New package bpfc-flowmon (architecture-specific): flowmon, flowmon-dns
+  and bpfc-flows, moved from bpfc-programs (which recommends it). The
+  programs are installed in /usr/share/bpfc/flowmon; the new
+  bpfc-flowmon-setup writes interfaces.d files that hold the settings and
+  include them (install, remove, status; every interface, a kind or chosen
+  interfaces; it reports programs that take precedence)
+- portscan-guard's examples move from index 10 to 30, out of flowmon's way
 * Thu Dec 10 2026 bpfc maintainers <brun064@gmail.com> - @VERSION@-@RELEASE@
 - flowmon: TOS and ICMP type out of the flow key: one flow for both
   directions whatever their DSCP, and for a ping's requests and replies

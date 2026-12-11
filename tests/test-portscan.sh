@@ -12,8 +12,8 @@ require_root portscan
 require_cmds portscan python3 ip tc
 
 BPFC=$PWD/bpfc
-PROG=$PWD/programs/portscan-guard/examples/interfaces.d/eth0/ingress/10.bpfc
-EGRESS=$PWD/programs/portscan-guard/examples/interfaces.d/eth0/egress/10.bpfc
+PROG=$PWD/programs/portscan-guard/examples/interfaces.d/eth0/ingress/30.bpfc
+EGRESS=$PWD/programs/portscan-guard/examples/interfaces.d/eth0/egress/30.bpfc
 CTL_BIN=$PWD/programs/portscan-guard/bpfc-portscanctl
 SEND=$PWD/tests/keys-send.py
 MAPS=/run/bpfc-portscan-$$
@@ -42,7 +42,7 @@ send() { ip netns exec PA python3 -I $SEND pa0 $RMAC "$@"; sleep 0.3; }
 CTL() { R "$CTL_BIN" --bpfc $BPFC --map-dir $MAPS "$@"; }
 # the guard at 10; priority 200 counts what it let through, per source address
 attach() {
-	R $BPFC -m $MAPS -i pr0 -d ingress -p 10 -f "${1:-$PROG}" >/dev/null || test_fail "attach guard"
+	R $BPFC -m $MAPS -i pr0 -d ingress -p 30 -f "${1:-$PROG}" >/dev/null || test_fail "attach guard"
 	R $BPFC -m $MAPS -i pr0 -d ingress -p 200 "match ip; count PASS ip-src; end-match" >/dev/null || test_fail "attach counter"
 }
 reset() { R $BPFC -i pr0 -c; R $BPFC -i pr0 -d egress -c; rm -f $MAPS/[A-Z]*; }
@@ -168,7 +168,7 @@ check "the resolver is BLOCKED" has status '^10\.77\.53\.53 +BLOCKED'
 
 echo "== UDP: with the egress program, answers to our queries are trusted"
 reset; attach
-R $BPFC -m $MAPS -i pr0 -d egress -p 10 -f $EGRESS >/dev/null || test_fail "attach egress"
+R $BPFC -m $MAPS -i pr0 -d egress -p 30 -f $EGRESS >/dev/null || test_fail "attach egress"
 CTL set mode block >/dev/null
 q=(); a=()
 for i in $(seq 1 15); do

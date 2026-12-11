@@ -7,7 +7,7 @@
 #   * UDP: records the first observed packet for each source/protocol/
 #     destination-port tuple during the scan window; UDP has no connection
 #     handshake, so this is an inferred service-contact record.
-#   * UDP replies: with the companion egress program (egress/10.bpfc) on the
+#   * UDP replies: with the companion egress program (egress/30.bpfc) on the
 #     same interface, a UDP packet that answers a flow this side sent within
 #     the UDP timeout (remote address, remote port and local port all match)
 #     is trusted: it is not scored and passes even while its source is

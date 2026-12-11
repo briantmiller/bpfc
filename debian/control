@@ -47,8 +47,10 @@ Depends: bpfc (>= ${source:Version}),
          bpfc (<< ${source:Version}.1~),
          gawk,
          ${misc:Depends},
-Description: programs built on bpfc: dataplane, ECMP, flow and link monitoring
- Everything in the bpfc source tree's programs/ folder: generators and
+Recommends: bpfc-flowmon,
+Description: programs built on bpfc: dataplane, ECMP, link monitoring
+ Everything in the bpfc source tree's programs/ folder but flowmon (in
+ bpfc-flowmon): generators and
  status tools that build on bpfc, with their profiles, include files,
  design notes and example programs.
  .
@@ -59,6 +61,24 @@ Description: programs built on bpfc: dataplane, ECMP, flow and link monitoring
     routes (bpfc-ecmp-gen, bpfc-ecmp-status)
   * linkcap: per-neighbor loss, delay and capacity from packet accounting
     (bpfc-linkcap-gen, bpfc-linkcap-status)
-  * flowmon: per-flow traffic and TCP retransmission and loss (bpfc-flows)
   * dedup: IPv4 duplicate-packet removal (bpfc-dedup)
   * portscan-guard: port-scan detection and blocking (bpfc-portscanctl)
+
+Package: bpfc-flowmon
+Architecture: linux-any
+Depends: bpfc (>= ${source:Version}),
+         bpfc (<< ${source:Version}.1~),
+         bash,
+         ${misc:Depends},
+Breaks: bpfc-programs (<< ${source:Version}~),
+Replaces: bpfc-programs (<< ${source:Version}~),
+Description: flow monitoring on bpfc: traffic, TCP loss, encapsulations, DNS
+ flowmon is a TC program for both hooks of every interface that records
+ each IPv4 flow: bytes and packets each way, interfaces, MACs, VLAN and
+ DSCP, and for TCP retransmissions and loss. It reads flows inside VLAN,
+ PPPoE, PPP, MPLS, GRE, VXLAN, Geneve, IP-in-IP, L2TP and GTP-U
+ encapsulations, and flowmon-dns adds the DNS names of the addresses.
+ .
+ bpfc-flowmon-setup installs them for bpfcd (every interface, a kind of
+ interface or chosen ones, with their settings), and bpfc-flows shows the
+ flows like top, as a table, JSON or CSV.

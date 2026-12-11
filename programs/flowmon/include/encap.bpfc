@@ -47,7 +47,7 @@
 # of it: a GRE packet carrying IPX is the outer IPv4 flow, protocol 47.
 # IPv6 is walked through but never the answer (OFF stays on the last IPv4).
 #
-# Settings (-s NAME=value):
+# Settings (-s NAME=value, or a const defined before the include):
 #   ENCAP_DEPTH       headers walked, 1-12 (default 8; each costs instructions)
 #   ENCAP_VXLAN_PORT, ENCAP_VXLAN_PORT2 (4789, 8472), ENCAP_GENEVE_PORT (6081),
 #   ENCAP_GTPU_PORT (2152), ENCAP_L2TP_PORT (1701), ENCAP_MPLSUDP_PORT (6635),
@@ -63,14 +63,14 @@
 #
 # Variables used: EC_* (declared and freed by encap-ip4).
 
-const ENCAP_DEPTH 8;
-const ENCAP_VXLAN_PORT 4789;
-const ENCAP_VXLAN_PORT2 8472;
-const ENCAP_GENEVE_PORT 6081;
-const ENCAP_GTPU_PORT 2152;
-const ENCAP_L2TP_PORT 1701;
-const ENCAP_MPLSUDP_PORT 6635;
-const ENCAP_GREUDP_PORT 4754;
+when !defined(ENCAP_DEPTH); const ENCAP_DEPTH 8; end-when;
+when !defined(ENCAP_VXLAN_PORT); const ENCAP_VXLAN_PORT 4789; end-when;
+when !defined(ENCAP_VXLAN_PORT2); const ENCAP_VXLAN_PORT2 8472; end-when;
+when !defined(ENCAP_GENEVE_PORT); const ENCAP_GENEVE_PORT 6081; end-when;
+when !defined(ENCAP_GTPU_PORT); const ENCAP_GTPU_PORT 2152; end-when;
+when !defined(ENCAP_L2TP_PORT); const ENCAP_L2TP_PORT 1701; end-when;
+when !defined(ENCAP_MPLSUDP_PORT); const ENCAP_MPLSUDP_PORT 6635; end-when;
+when !defined(ENCAP_GREUDP_PORT); const ENCAP_GREUDP_PORT 4754; end-when;
 
 # What is at EC_O, besides EtherTypes (0x0800, 0x86DD, 0x8100, 0x8864, 0x8847,
 # 0x6558): these are below 0x0600, where no EtherType is.

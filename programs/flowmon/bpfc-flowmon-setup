@@ -1,0 +1,328 @@
+#!/bin/sh
+# bpfc-flowmon-setup -- install, change and remove flowmon's programs for bpfcd.
+#
+# flowmon (IPv4 flows, flowmon.bpfc) and flowmon-dns (DNS names,
+# flowmon-dns.bpfc) live in /usr/share/bpfc/flowmon/. This tool writes small
+# files into bpfcd's interfaces.d that hold the settings and include them:
+#   <target>/ingress/10.bpfc  <target>/egress/10.bpfc   flowmon
+#   <target>/ingress/20.bpfc  <target>/egress/20.bpfc   flowmon-dns
+# then has bpfcd reload. Package upgrades update the programs themselves; the
+# files keep only the settings. POSIX sh: runs with dash, ash and busybox.
+
+PROG=bpfc-flowmon-setup
+DATA=/usr/share/bpfc/flowmon/
+MARK="# Managed by $PROG"
+
+usage() {
+	cat <<'USAGE'
+Usage: bpfc-flowmon-setup [options] install [TARGET...]
+       bpfc-flowmon-setup [options] remove [TARGET...]
+       bpfc-flowmon-setup [options] status
+
+Installs flowmon (index 10) and flowmon-dns (index 20) on TC ingress and
+egress for bpfcd, then reloads bpfcd. A TARGET is what bpfcd's interfaces.d
+calls a folder: an interface (eth0), %all% (every interface; the default for
+install) or %<kind>% (every interface of a kind: %vlan%, %gre%, %veth%).
+An interface's own files take precedence over %<kind>%, and those over %all%.
+
+install     write the files (again); settings already in them are kept
+remove      delete the files this tool wrote (of every target without TARGET)
+status      the targets installed, their settings, and what overrides them
+
+Options:
+  --no-dns              flowmon only: no flowmon-dns (and remove it from TARGET)
+  --index N             flowmon's index (default 10); flowmon-dns gets N+10
+  --set NAME=VALUE      a setting, repeatable (kept by later installs):
+                          FM_FLOWS (10000)        flows kept (maps are sized by it)
+                          FM_REORDER_MS (10)      TCP hole filled within: reordering
+                          FM_DECAP (1)            0: count outer headers only
+                          ENCAP_DEPTH (8)         encapsulation headers walked, 1-12
+                          DNS_ENTRIES (8192)      DNS responses kept (512 bytes each)
+                          DNS_HOSTS (16384)       addresses with a name kept
+                          DNS_MATCH (1)           0: also responses without a query seen
+                          DNS_WAIT_MS (5000)      query to response, at most
+                          DNS_ANSWERS (8)         answer records read per response
+                        and the ENCAP_*_PORT settings of encap.bpfc
+  --unset NAME          drop a setting (back to the default)
+  --reset               drop every setting
+  --force               replace a program at the same index that this tool
+                        did not write (it is kept as .<index>.bpfc.replaced)
+  -n, --netns NAME      the bpfcd instance of network namespace NAME
+  --config-dir DIR      the interfaces.d to write (default: bpfcctl env)
+  --programs-dir DIR    where flowmon.bpfc is (default /usr/share/bpfc/flowmon)
+  --no-reload           don't reload bpfcd
+  --dry-run             print what would change, change nothing
+  -h, --help            this help
+
+Examples:
+  bpfc-flowmon-setup install                        # every interface, with DNS names
+  bpfc-flowmon-setup install eth0 eth1 --no-dns
+  bpfc-flowmon-setup install --set FM_FLOWS=50000   # %all% again, bigger maps
+  bpfc-flowmon-setup remove
+USAGE
+}
+
+die() { echo "$PROG: $*" >&2; exit 1; }
+warn() { echo "$PROG: $*" >&2; }
+note() { echo "$*"; }
+
+# ------------------------------------------------------------ arguments
+CMD=; TARGETS=; NETNS=; CONFIG_DIR=; REST_DIR=; DNS=1; INDEX=10; FORCE=0
+RELOAD=1; DRYRUN=0; RESET=0; SETS=; UNSETS=
+[ -d "$(dirname "$0")/share" ] && [ -f "$(dirname "$0")/share/flowmon.bpfc" ] && DATA=$(cd "$(dirname "$0")/share" && pwd)/
+NL='
+'
+need() { [ $# -ge 2 ] || die "$1 needs a value"; }
+while [ $# -gt 0 ]; do
+	case $1 in
+	install|remove|status) [ -z "$CMD" ] || die "one command at a time ($CMD, $1)"; CMD=$1 ;;
+	--no-dns) DNS=0 ;;
+	--index) need "$@"; INDEX=$2; shift ;;
+	--index=*) INDEX=${1#*=} ;;
+	--set) need "$@"; SETS="$SETS$2$NL"; shift ;;
+	--set=*) SETS="$SETS${1#*=}$NL" ;;
+	--unset) need "$@"; UNSETS="$UNSETS $2"; shift ;;
+	--unset=*) UNSETS="$UNSETS ${1#*=}" ;;
+	--reset) RESET=1 ;;
+	--force) FORCE=1 ;;
+	-n|--netns) need "$@"; NETNS=$2; shift ;;
+	--netns=*) NETNS=${1#*=} ;;
+	--config-dir) need "$@"; CONFIG_DIR=$2; shift ;;
+	--config-dir=*) CONFIG_DIR=${1#*=} ;;
+	--programs-dir) need "$@"; DATA=${2%/}/; shift ;;
+	--programs-dir=*) DATA=${1#*=}; DATA=${DATA%/}/ ;;
+	--no-reload) RELOAD=0 ;;
+	--dry-run) DRYRUN=1 ;;
+	-h|--help) usage; exit 0 ;;
+	-*) die "unknown option $1 (--help)" ;;
+	*) [ -n "$CMD" ] || die "unknown command $1 (install, remove, status)"
+	   case $1 in */*|.|..|'') die "bad target '$1'" ;; esac
+	   TARGETS="$TARGETS $1" ;;
+	esac
+	shift
+done
+[ -n "$CMD" ] || { usage >&2; exit 1; }
+case $INDEX in ''|*[!0-9]*) die "--index takes a number" ;; esac
+INDEX=$((INDEX + 0)); DNSINDEX=$((INDEX + 10))
+[ "$INDEX" -ge 1 ] && [ "$DNSINDEX" -le 65535 ] || die "--index must be 1 to 65525"
+[ "$CMD" = status ] && [ -n "$TARGETS" ] && die "status takes no target"
+
+# Settings: NAME=VALUE, NAME a const name, VALUE a plain word.
+KNOWN="FM_FLOWS FM_REORDER_MS FM_DECAP ENCAP_DEPTH ENCAP_VXLAN_PORT ENCAP_VXLAN_PORT2
+ENCAP_GENEVE_PORT ENCAP_GTPU_PORT ENCAP_L2TP_PORT ENCAP_MPLSUDP_PORT ENCAP_GREUDP_PORT
+DNS_ENTRIES DNS_HOSTS DNS_MATCH DNS_WAIT_MS DNS_ANSWERS"
+valid_name() { case $1 in ''|[!A-Z_]*|*[!A-Z0-9_]*) return 1 ;; esac; return 0; }
+echo "$SETS" | while IFS= read -r s; do
+	[ -n "$s" ] || continue
+	n=${s%%=*}; v=${s#*=}
+	[ "$n" != "$s" ] || die "--set takes NAME=VALUE: $s"
+	valid_name "$n" || die "bad setting name '$n' (A-Z, 0-9, _)"
+	case $v in ''|*[!A-Za-z0-9_.:-]*) die "bad value for $n: '$v'" ;; esac
+	case " $(echo $KNOWN) " in *" $n "*) ;; *) warn "$n is not a flowmon setting; written anyway" ;; esac
+done || exit 1
+for n in $UNSETS; do valid_name "$n" || die "bad setting name '$n'"; done
+
+# ------------------------------------------------------------ paths
+if [ -z "$CONFIG_DIR" ]; then
+	if command -v bpfcctl >/dev/null 2>&1 && env=$(bpfcctl ${NETNS:+-n "$NETNS"} env 2>/dev/null); then
+		CONFIG_DIR=$(echo "$env" | sed -n "s/^BPFC_CONFIG_DIR='\(.*\)'$/\1/p")
+		REST_DIR=$(echo "$env" | sed -n "s/^BPFC_REST_DIR='\(.*\)'$/\1/p")
+	fi
+	if [ -z "$CONFIG_DIR" ]; then
+		CONFIG_DIR=/etc/bpfc/interfaces.d
+		[ -z "$NETNS" ] || CONFIG_DIR=/etc/bpfc/netns/$NETNS/interfaces.d
+	fi
+fi
+CONFIG_DIR=${CONFIG_DIR%/}
+[ "$CMD" = status ] || [ -f "${DATA}flowmon.bpfc" ] || die "${DATA}flowmon.bpfc is missing (--programs-dir)"
+
+# ------------------------------------------------------------ helpers
+managed() { [ -f "$1" ] && head -n 1 "$1" | grep -q "^$MARK"; }
+
+# The program a managed file includes: flowmon or flowmon-dns.
+program_of() { sed -n 's,^include .*/\(flowmon[a-z-]*\)\.bpfc;$,\1,p' "$1" | head -n 1; }
+
+# The settings in a managed file, one NAME=VALUE per line.
+settings_of() { sed -n 's/^const \([A-Z0-9_]*\) \([^;]*\);$/\1=\2/p' "$1"; }
+
+# Whether setting NAME belongs in program P's file.
+applies() {
+	case $1 in
+	FM_*) [ "$2" = flowmon ] ;;
+	DNS_*) [ "$2" = flowmon-dns ] ;;
+	*) return 0 ;;
+	esac
+}
+
+# Other files of the same slot (another extension: 10.acl).
+other_at() {
+	for f in "$1/$2".*; do
+		[ -e "$f" ] || continue
+		[ "$f" = "$1/$2.bpfc" ] && continue
+		echo "$f"
+	done
+}
+
+do_write() {   # do_write FILE CONTENT
+	if [ "$DRYRUN" = 1 ]; then
+		if [ -f "$1" ] && [ "$(cat "$1")" = "$2" ]; then return 0; fi
+		note "would write $1:"; echo "$2" | sed 's/^/    /'; return 0
+	fi
+	if [ -f "$1" ] && [ "$(cat "$1")" = "$2" ]; then return 0; fi
+	mkdir -p "$(dirname "$1")" || die "cannot create $(dirname "$1")"
+	tmp=$(dirname "$1")/.$(basename "$1").tmp.$$
+	( umask 022; printf '%s\n' "$2" > "$tmp" ) || { rm -f "$tmp"; die "cannot write $1"; }
+	mv -f "$tmp" "$1" || { rm -f "$tmp"; die "cannot write $1"; }
+	CHANGED=1
+	note "wrote $1"
+}
+
+do_remove() {
+	# A program that install --force set aside goes back in its place.
+	d=$(dirname "$1"); i=${1##*/}; i=${i%.bpfc}; back=
+	for b in "$d/.$i".*.replaced; do [ -e "$b" ] && back=$b && break; done
+	if [ "$DRYRUN" = 1 ]; then
+		note "would remove $1"
+		[ -z "$back" ] || note "would put back $(basename "${back#$d/.}" .replaced)"
+		return 0
+	fi
+	rm -f "$1" && CHANGED=1 && note "removed $1"
+	if [ -n "$back" ]; then
+		o=${back#$d/.}; o=$d/${o%.replaced}
+		mv -f "$back" "$o" && note "put back $o"
+	fi
+	# Folders this left empty: the hook's, then the target's.
+	rmdir "$d" 2>/dev/null && rmdir "$(dirname "$d")" 2>/dev/null
+	return 0
+}
+
+# Warn about files that take precedence over TARGET's at index IDX: the same
+# slot in a more specific folder (an empty file there excludes the slot), or
+# in bpfcd's REST folder.
+shadows() {   # shadows TARGET HOOK IDX
+	t=$1; h=$2; i=$3
+	for d in "$CONFIG_DIR"/* ${REST_DIR:+"$REST_DIR"/*}; do
+		[ -d "$d" ] || continue
+		n=${d##*/}
+		over=0
+		case $t in
+		%all%) [ "$n" = %all% ] || over=1 ;;
+		%*%) case $n in %*%) ;; *) over=2 ;; esac ;;
+		esac
+		[ "$n" = "$t" ] && [ "$d" != "$CONFIG_DIR/$n" ] && over=1   # the REST copy
+		[ "$over" -gt 0 ] || continue
+		for f in "$d/$h/$i".*; do
+			[ -e "$f" ] || continue
+			managed "$f" && continue
+			why="runs instead of flowmon there"
+			[ -s "$f" ] || why="is empty: no program at $i there"
+			if [ "$over" = 2 ]; then
+				k=${t#%}; k=${k%%%}
+				warn "$f $why, if $n is a $k interface"
+			else
+				warn "$f $why"
+			fi
+		done
+	done
+}
+
+# ------------------------------------------------------------ commands
+CHANGED=0
+
+cmd_install() {
+	[ -n "$TARGETS" ] || TARGETS=%all%
+	for t in $TARGETS; do
+		progs=flowmon
+		[ "$DNS" = 1 ] && progs="flowmon flowmon-dns"
+		for p in $progs; do
+			i=$INDEX; [ "$p" = flowmon-dns ] && i=$DNSINDEX
+			for h in ingress egress; do
+				dir=$CONFIG_DIR/$t/$h; f=$dir/$i.bpfc
+				# The settings: those in the file already, then --reset,
+				# --unset and --set.
+				cur=
+				if managed "$f"; then
+					[ "$(program_of "$f")" = "$p" ] || die "$f is $(program_of "$f"), not $p: remove it first"
+					[ "$RESET" = 1 ] || cur=$(settings_of "$f")
+				elif [ -e "$f" ] || [ -n "$(other_at "$dir" "$i")" ]; then
+					o=$f; [ -e "$f" ] || o=$(other_at "$dir" "$i" | head -n 1)
+					[ "$FORCE" = 1 ] || die "$o is another program at index $i: --force replaces it, --index N picks another"
+					if [ "$DRYRUN" = 1 ]; then note "would keep $o as $dir/.${o##*/}.replaced"
+					else mv -f "$o" "$dir/.${o##*/}.replaced" && note "kept $o as $dir/.${o##*/}.replaced"; fi
+				fi
+				for n in $UNSETS; do cur=$(echo "$cur" | grep -v "^$n="); done
+				new=$(printf '%s' "$SETS" | while IFS= read -r s; do [ -n "$s" ] && applies "${s%%=*}" "$p" && echo "$s"; done)
+				for s in $new; do cur=$(echo "$cur" | grep -v "^${s%%=*}="); done
+				all=$(printf '%s\n%s\n' "$cur" "$new" | grep . | sort)
+				what="flowmon: IPv4 flows"; [ "$p" = flowmon-dns ] && what="flowmon-dns: DNS names for flowmon"
+				body="$MARK: run it again to change the settings.
+# $what, $t $h. The program is ${DATA}$p.bpfc."
+				for s in $all; do body="$body${NL}const ${s%%=*} ${s#*=};"; done
+				body="$body${NL}include ${DATA}$p.bpfc;"
+				do_write "$f" "$body"
+				shadows "$t" "$h" "$i"
+			done
+		done
+		if [ "$DNS" = 0 ]; then
+			for h in ingress egress; do
+				f=$CONFIG_DIR/$t/$h/$DNSINDEX.bpfc
+				managed "$f" && [ "$(program_of "$f")" = flowmon-dns ] && do_remove "$f"
+			done
+		fi
+	done
+}
+
+# Every managed file under CONFIG_DIR: target hook index program.
+installed() {
+	for f in "$CONFIG_DIR"/*/*/*.bpfc; do
+		managed "$f" || continue
+		h=${f%/*}; t=${h%/*}
+		i=${f##*/}; i=${i%.bpfc}
+		echo "${t##*/} ${h##*/} $i $(program_of "$f")"
+	done
+}
+
+cmd_remove() {
+	found=0
+	for f in "$CONFIG_DIR"/*/*/*.bpfc; do
+		managed "$f" || continue
+		h=${f%/*}; t=${h%/*}; t=${t##*/}
+		if [ -n "$TARGETS" ]; then
+			case " $TARGETS " in *" $t "*) ;; *) continue ;; esac
+		fi
+		found=1
+		do_remove "$f"
+	done
+	[ "$found" = 1 ] || note "nothing to remove${TARGETS:+ for$TARGETS}"
+}
+
+cmd_status() {
+	list=$(installed)
+	if [ -z "$list" ]; then
+		note "flowmon is not installed in $CONFIG_DIR (bpfc-flowmon-setup install)"
+		return 0
+	fi
+	note "In $CONFIG_DIR:"
+	echo "$list" | while read -r t h i p; do
+		s=$(settings_of "$CONFIG_DIR/$t/$h/$i.bpfc" | tr '\n' ' '); s=${s% }
+		printf '  %-14s %-8s %5s  %-12s %s\n' "$t" "$h" "$i" "$p" "${s:-(defaults)}"
+	done
+	echo "$list" | while read -r t h i p; do shadows "$t" "$h" "$i"; done
+	command -v bpfcctl >/dev/null 2>&1 && note "bpfcctl${NETNS:+ -n $NETNS} status: whether bpfcd runs them"
+	return 0
+}
+
+case $CMD in
+install) cmd_install ;;
+remove) cmd_remove ;;
+status) cmd_status; exit 0 ;;
+esac
+
+if [ "$CHANGED" = 1 ] && [ "$RELOAD" = 1 ] && [ "$DRYRUN" = 0 ]; then
+	if command -v bpfcctl >/dev/null 2>&1; then
+		bpfcctl ${NETNS:+-n "$NETNS"} reload || warn "bpfcctl reload failed: is bpfcd running? (bpfcctl status)"
+	else
+		warn "bpfcctl not found: reload bpfcd to apply the change"
+	fi
+fi
+exit 0

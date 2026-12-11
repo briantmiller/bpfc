@@ -11,12 +11,13 @@ license="GPL-3.0-or-later"
 makedepends="linux-headers"
 # The compile suite (tests/run-tests.sh) is bash and uses coreutils.
 checkdepends="bash coreutils"
-install="$pkgname.pre-install $pkgname.post-upgrade $pkgname-programs.post-upgrade"
+install="$pkgname.pre-install $pkgname.post-upgrade $pkgname-programs.post-upgrade $pkgname-flowmon.post-upgrade"
 subpackages="
 	$pkgname-doc
 	$pkgname-openrc
 	$pkgname-container:container:noarch
 	$pkgname-programs:programs:noarch
+	$pkgname-flowmon:flowmon
 	"
 source="$pkgname-$pkgver.tar.gz
 	bpfcd.initd
@@ -27,7 +28,8 @@ _make_vars() {
 	echo VERSION="$pkgver" PREFIX=/usr SYSCONFDIR=/etc LIBEXECDIR=/usr/libexec \
 		LOCALSTATEDIR=/var/lib DOCDIR=/usr/share/doc/bpfc \
 		CONTAINER_DOCDIR=/usr/share/doc/bpfc-container \
-		PROGRAMS_DOCDIR=/usr/share/doc/bpfc-programs
+		PROGRAMS_DOCDIR=/usr/share/doc/bpfc-programs \
+		FLOWMON_DOCDIR=/usr/share/doc/bpfc-flowmon
 }
 
 build() {
@@ -60,10 +62,19 @@ container() {
 }
 
 programs() {
-	pkgdesc="Programs built on bpfc: dataplane, ECMP, flow and link monitoring, dedup, port-scan guard"
+	pkgdesc="Programs built on bpfc: dataplane, ECMP, link monitoring, dedup, port-scan guard"
 	depends="$pkgname=$pkgver-r$pkgrel bash gawk coreutils"
-	# Everything under programs/, whatever it holds (see the Makefile). The
+	# Everything under programs/ but flowmon (see the Makefile). The
 	# example programs stay in this package: they are copied into /etc/bpfc.
 	# shellcheck disable=SC2046
 	make -C "$builddir" install-programs DESTDIR="$subpkgdir" $(_make_vars)
+}
+
+flowmon() {
+	pkgdesc="Flow monitoring on bpfc: per-flow traffic, TCP loss, encapsulations and DNS names"
+	depends="$pkgname=$pkgver-r$pkgrel bash coreutils"
+	# Its files were in bpfc-programs before.
+	replaces="$pkgname-programs"
+	# shellcheck disable=SC2046
+	make -C "$builddir" install-flowmon DESTDIR="$subpkgdir" $(_make_vars)
 }

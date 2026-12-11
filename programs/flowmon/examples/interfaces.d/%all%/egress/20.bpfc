@@ -1,2 +1,3 @@
-# flowmon DNS names on egress: the same program as ingress.
-include ../ingress/20.bpfc;
+# Managed by bpfc-flowmon-setup: run it again to change the settings.
+# flowmon-dns: DNS names for flowmon, %all% egress. The program is /usr/share/bpfc/flowmon/flowmon-dns.bpfc.
+include /usr/share/bpfc/flowmon/flowmon-dns.bpfc;

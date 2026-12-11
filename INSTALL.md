@@ -36,6 +36,7 @@ dnf install gcc make kernel-headers rpm-build systemd-rpm-macros
 | Privileges | root, or `CAP_NET_ADMIN` and `CAP_SYS_ADMIN` (`CAP_BPF` on newer kernels) |
 | Maps | a bpffs mounted at `/sys/fs/bpf` (the default on RHEL), or another directory with `-m` |
 | bpfc-programs tools | `bash` 4.4+, `gawk` and coreutils |
+| bpfc-flowmon tools | `bpfc-flows`: `bash` 4.4+ and coreutils; `bpfc-flowmon-setup`: any POSIX `sh` |
 
 If the kernel headers at build time are 5.16 or later (RHEL 9 backports this), `bpfc -I` also prints how many instructions the verifier processed (`verified=`), which the `verifier-budget` test uses. The Makefile detects this by itself.
 
@@ -64,7 +65,8 @@ No installation is needed to try bpfc: run `./bpfc` from the tree. The bpfc-prog
 make install                         # everything: bpfc, bpfcd, bpfcctl, frontends, docs, and the programs
 make install-core                    # only what goes in the bpfc package
 make install-container               # only what goes in bpfc-container
-make install-programs                # only what goes in bpfc-programs (everything under programs/)
+make install-programs                # only what goes in bpfc-programs (everything under programs/ but flowmon)
+make install-flowmon                 # only what goes in bpfc-flowmon (programs/flowmon)
 make install DESTDIR=/tmp/stage      # stage into a directory (for packaging)
 make install PREFIX=/usr/local
 ```
@@ -78,6 +80,7 @@ make install PREFIX=/usr/local
 | `DATADIR` | `$(PREFIX)/share` |
 | `DOCDIR` | `$(PREFIX)/share/doc/bpfc` |
 | `PROGRAMS_DOCDIR` | `$(PREFIX)/share/doc/bpfc-programs` |
+| `FLOWMON_DOCDIR` | `$(PREFIX)/share/doc/bpfc-flowmon` |
 | `CONTAINER_DOCDIR` | `$(PREFIX)/share/doc/bpfc-container` |
 | `LIBEXECDIR` | `$(PREFIX)/libexec` |
 | `SYSCONFDIR` | `/etc` |
@@ -103,12 +106,13 @@ What goes where (with the defaults):
 | `/usr/share/man/man8/`, `man5/` | `bpfc(8)`, `bpfcd(8)`, `bpfcctl(8)`, `bpfc.conf(5)` |
 | `/usr/share/doc/bpfc/` | README, guides and `examples/` (`xdp`, `tc`, `flow`, `acl`, `interfaces.d`) |
 
-`make install-programs` installs whatever `programs/` holds, one subfolder per program. Nothing has to be listed in the Makefile or the spec when a program is added:
+`make install-programs` installs whatever `programs/` holds, one subfolder per program. Nothing has to be listed in the Makefile or the spec when a program is added. The exception is a program with a package of its own, listed in the Makefile's `SEPARATE_PROGRAMS` (flowmon, in `bpfc-flowmon`): `make install-<name>` installs it with the same rules, its documents straight in `/usr/share/doc/bpfc-<name>/`.
 
 | In `programs/<name>/` | Installed to |
 | :--- | :--- |
 | executable files | `/usr/sbin/` |
 | `profiles/*.profile` | `/usr/share/bpfc/<name>/profiles/`, with `/etc/bpfc/<name>/profiles.d/` created for local profiles |
+| `share/*` | `/usr/share/bpfc/<name>/` (programs that files in `/etc/bpfc` include, as flowmon's) |
 | `*.md` | `/usr/share/doc/bpfc-programs/<name>/` |
 | `examples/` | `/usr/share/doc/bpfc-programs/<name>/examples/` |
 | `include/*.bpfc` | `/etc/bpfc/include/` (configuration files) |
@@ -123,17 +127,20 @@ make rpm RPMBUILD_OPTS="--with static"        # statically linked binaries
 make rpm RELEASE=8                            # another release number
 ```
 
-`make rpm` prints the paths of the RPMs it built. There are three packages:
+`make rpm` prints the paths of the RPMs it built. There are four packages:
 
 | Package | Contents | Requires |
 | :--- | :--- | :--- |
 | `bpfc` | bpfc, bpfcd, bpfcctl, the ACL frontend, the systemd units, man pages, docs and examples | |
 | `bpfc-container` | `bpfcd-entrypoint`, to run bpfcd as a container's PID 1 without systemd | `bpfc` of the same build |
-| `bpfc-programs` | the included programs: dataplane, ECMP, linkcap, dedup, flowmon, portscan-guard, with their status tools, profiles, include files, design notes and examples | `bpfc` of the same build, `bash`, `gawk`, coreutils |
+| `bpfc-programs` | the included programs: dataplane, ECMP, linkcap, dedup, portscan-guard, with their status tools, profiles, include files, design notes and examples; recommends `bpfc-flowmon` | `bpfc` of the same build, `bash`, `gawk`, coreutils |
+| `bpfc-flowmon` | flow monitoring, architecture-specific: flowmon and flowmon-dns in `/usr/share/bpfc/flowmon/`, `encap.bpfc`, `bpfc-flowmon-setup` and `bpfc-flows` | `bpfc` of the same build, `bash`, coreutils |
 
 ```bash
-dnf install ./rpmbuild/RPMS/*/bpfc-[0-9]*.rpm ./rpmbuild/RPMS/*/bpfc-programs-*.rpm
+dnf install ./rpmbuild/RPMS/*/bpfc-[0-9]*.rpm ./rpmbuild/RPMS/*/bpfc-programs-*.rpm ./rpmbuild/RPMS/*/bpfc-flowmon-*.rpm
 ```
+
+flowmon was in `bpfc-programs` before 0.2.0. Upgrading brings in `bpfc-flowmon` (a weak dependency, which dnf installs by default), so programs that include `encap.bpfc` keep working.
 
 Neither `bpfc` nor `bpfc-container` requires systemd. The unit files simply go unused in a container.
 
@@ -147,10 +154,10 @@ DEB_BUILD_PROFILES=pkg.bpfc.static make deb    # statically linked binaries
 DEB_BUILD_OPTIONS=nocheck make deb             # skip the compile tests run during the build
 ```
 
-`make deb` builds from the source tarball (`make dist`), as `make rpm` does, and prints the paths of the packages it built. The three packages match the RPMs: `bpfc` (architecture-specific), and `bpfc-container` and `bpfc-programs` (architecture `all`). `bpfc-programs` depends on `bpfc` of the same build and on `gawk`.
+`make deb` builds from the source tarball (`make dist`), as `make rpm` does, and prints the paths of the packages it built. The four packages match the RPMs: `bpfc` and `bpfc-flowmon` (architecture-specific), and `bpfc-container` and `bpfc-programs` (architecture `all`). `bpfc-programs` depends on `bpfc` of the same build and on `gawk`, and recommends `bpfc-flowmon`.
 
 ```bash
-apt install ./debbuild/bpfc_*.deb ./debbuild/bpfc-programs_*.deb     # apt resolves the dependencies
+apt install ./debbuild/bpfc_*.deb ./debbuild/bpfc-programs_*.deb ./debbuild/bpfc-flowmon_*.deb   # apt resolves the dependencies
 ```
 
 The packaging is in `debian/` and also builds with the usual Debian tools in an unpacked tree (`dpkg-buildpackage -us -uc -b`, `sbuild`, `pbuilder`). The version in `debian/changelog` must match `VERSION` in the Makefile: after changing `VERSION`, add a changelog entry (`dch -v <version>-1`), or `make deb` stops with a message saying so. The Debian revision (`-1`) is separate from the RPM `RELEASE`.
@@ -179,6 +186,7 @@ On Alpine itself, `make apk` runs `abuild`. That needs `apk add alpine-sdk linux
 | `bpfc-doc` | man pages, guides and examples (installed automatically with `docs`) |
 | `bpfc-container` | `bpfcd-entrypoint`, to run bpfcd as a container's PID 1 |
 | `bpfc-programs` | the included programs, their examples and profiles; depends on bash, gawk and coreutils |
+| `bpfc-flowmon` | flow monitoring (architecture-specific); depends on bash and coreutils |
 
 ```bash
 apk add --allow-untrusted ./apkbuild/packages/*/x86_64/bpfc-0*.apk \
@@ -196,11 +204,11 @@ The OpenRC service mounts bpffs at `/sys/fs/bpf` if it isn't mounted yet (`bpfcd
 make arch                    # on Arch as a normal user (makepkg), or in an Arch container with podman/docker
 make arch ARCH_STATIC=1      # statically linked binaries
 make arch MAKEPKG_OPTS=--nocheck
-pacman -U archbuild/bpfc-0*.pkg.tar.zst archbuild/bpfc-programs-*.pkg.tar.zst
+pacman -U archbuild/bpfc-0*.pkg.tar.zst archbuild/bpfc-programs-*.pkg.tar.zst archbuild/bpfc-flowmon-*.pkg.tar.zst
 systemctl enable --now bpfcd
 ```
 
-`make arch` writes `archbuild/PKGBUILD` from `dist/arch/PKGBUILD.in` (version, checksum, and the include files as `backup`) and runs `makepkg`. makepkg refuses to run as root, so as root (or off Arch) `make arch` runs it in an `archlinux:base-devel` container as an unprivileged user. It builds the same three packages as the RPMs: `bpfc`, `bpfc-container` and `bpfc-programs`.
+`make arch` writes `archbuild/PKGBUILD` from `dist/arch/PKGBUILD.in` (version, checksum, and the include files as `backup`) and runs `makepkg`. makepkg refuses to run as root, so as root (or off Arch) `make arch` runs it in an `archlinux:base-devel` container as an unprivileged user. It builds the same four packages as the RPMs: `bpfc`, `bpfc-container`, `bpfc-programs` and `bpfc-flowmon`.
 
 The binaries go in `/usr/bin`, since `/usr/sbin` is a symlink to it on Arch (the units' `/usr/sbin/bpfcd` resolves through it). pacman's systemd hooks create the `bpfc` group from the sysusers.d file. `bpfcd.service` isn't enabled on installation.
 
@@ -211,7 +219,7 @@ The binaries go in `/usr/bin`, since `/usr/sbin` is a symlink to it on Arch (the
 ```bash
 echo "src-link bpfc /path/to/bpfc/dist/openwrt" >> feeds.conf     # in the OpenWrt tree or SDK
 ./scripts/feeds update bpfc && ./scripts/feeds install -a -p bpfc
-make menuconfig                                                    # Network -> bpfc, bpfc-programs
+make menuconfig                                                    # Network -> bpfc, bpfc-programs, bpfc-flowmon
 make package/bpfc/compile V=s                                      # packages in bin/packages/<arch>/bpfc/
 ```
 
@@ -221,6 +229,7 @@ make package/bpfc/compile V=s                                      # packages in
 | :--- | :--- |
 | `bpfc` | bpfc, bpfcd, bpfcctl, the ACL frontend, `/etc/bpfc`, a procd service `/etc/init.d/bpfcd`; depends on `kmod-sched-core` (clsact) and `kmod-sched-bpf` (cls_bpf) |
 | `bpfc-programs` | the included programs; depends on bash and gawk, which are large for a small router |
+| `bpfc-flowmon` | flow monitoring; `bpfc-flows` depends on bash (`bpfc-flowmon-setup` runs with the router's own shell) |
 
 There's no `bpfc-container` package for OpenWrt.
 

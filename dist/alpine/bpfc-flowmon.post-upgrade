@@ -1,0 +1,7 @@
+#!/bin/sh
+# Upgrade: bpfcctl check has bpfcd compile every program, flowmon's with its
+# new files, and lists those that failed or warned (a failed one keeps
+# running its previous version). --once: another package's hook may have
+# done it already in this upgrade.
+/usr/sbin/bpfcctl check --once || :
+exit 0

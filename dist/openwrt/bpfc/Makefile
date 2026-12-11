@@ -6,7 +6,7 @@
 #
 #   echo "src-link bpfc /path/to/bpfc/dist/openwrt" >> feeds.conf
 #   ./scripts/feeds update bpfc && ./scripts/feeds install -a -p bpfc
-#   make menuconfig                      # Network -> bpfc (and bpfc-programs)
+#   make menuconfig                      # Network -> bpfc (bpfc-programs, bpfc-flowmon)
 #   make package/bpfc/compile V=s
 #
 # The packages land in bin/packages/<arch>/bpfc/. BPFC_SRC=<dir> builds
@@ -53,17 +53,31 @@ endef
 
 define Package/bpfc-programs
   $(call Package/bpfc/Default)
-  TITLE:=Programs built on bpfc: dataplane, ECMP, flow and link monitoring
+  TITLE:=Programs built on bpfc: dataplane, ECMP, link monitoring
   DEPENDS:=+bpfc +bash +gawk
   PKGARCH:=all
 endef
 
 define Package/bpfc-programs/description
-  Everything in the bpfc source tree's programs/ folder: generators and
-  status tools for the FEC/ARQ dataplane, bandwidth-aware ECMP, per-neighbor
-  link capacity, flow monitoring, duplicate removal and port-scan guarding,
+  Everything in the bpfc source tree's programs/ folder but flowmon:
+  generators and status tools for the FEC/ARQ dataplane, bandwidth-aware
+  ECMP, per-neighbor link capacity, duplicate removal and port-scan guarding,
   with their profiles, include files, design notes and examples. The tools
   are bash scripts and need bash and gawk.
+endef
+
+# Architecture-specific, like bpfc (its tools are to become binaries).
+define Package/bpfc-flowmon
+  $(call Package/bpfc/Default)
+  TITLE:=Flow monitoring on bpfc: traffic, TCP loss, encapsulations, DNS names
+  DEPENDS:=+bpfc +bash
+endef
+
+define Package/bpfc-flowmon/description
+  flowmon records each IPv4 flow on every interface (traffic each way, TCP
+  retransmissions and loss), inside VLAN, PPPoE, PPP, MPLS, GRE, VXLAN and
+  other encapsulations, and flowmon-dns adds DNS names. bpfc-flowmon-setup
+  installs them for bpfcd; bpfc-flows shows the flows. bpfc-flows needs bash.
 endef
 
 define Package/bpfc/conffiles
@@ -76,15 +90,21 @@ define BPFC_NL
 
 endef
 BPFC_SPACE := $(subst ,, )
-BPFC_INCLUDES := $(addprefix /etc/bpfc/include/,$(sort $(notdir $(wildcard $(BPFC_SRC)/programs/*/include/*.bpfc))))
+BPFC_INCLUDES := $(addprefix /etc/bpfc/include/,$(sort $(notdir $(filter-out $(BPFC_SRC)/programs/flowmon/%,$(wildcard $(BPFC_SRC)/programs/*/include/*.bpfc)))))
+BPFC_FLOWMON_INCLUDES := $(addprefix /etc/bpfc/include/,$(sort $(notdir $(wildcard $(BPFC_SRC)/programs/flowmon/include/*.bpfc))))
 
 define Package/bpfc-programs/conffiles
 $(subst $(BPFC_SPACE),$(BPFC_NL),$(BPFC_INCLUDES))
 endef
 
+define Package/bpfc-flowmon/conffiles
+$(subst $(BPFC_SPACE),$(BPFC_NL),$(BPFC_FLOWMON_INCLUDES))
+endef
+
 BPFC_MAKE_VARS = \
 	VERSION=$(PKG_VERSION) PREFIX=/usr SYSCONFDIR=/etc LIBEXECDIR=/usr/libexec \
-	LOCALSTATEDIR=/var/lib PROGRAMS_DOCDIR=/usr/share/doc/bpfc-programs
+	LOCALSTATEDIR=/var/lib PROGRAMS_DOCDIR=/usr/share/doc/bpfc-programs \
+	FLOWMON_DOCDIR=/usr/share/doc/bpfc-flowmon
 
 # A copy of the tree without what a host build left in it (binaries that
 # would otherwise look up to date), and without the version control data.
@@ -141,5 +161,16 @@ define Package/bpfc-programs/install
 	$(MAKE) -C $(PKG_BUILD_DIR) install-programs DESTDIR=$(1) $(BPFC_MAKE_VARS)
 endef
 
+define Package/bpfc-flowmon/postinst
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || /usr/sbin/bpfcctl check --once || true
+exit 0
+endef
+
+define Package/bpfc-flowmon/install
+	$(MAKE) -C $(PKG_BUILD_DIR) install-flowmon DESTDIR=$(1) $(BPFC_MAKE_VARS)
+endef
+
 $(eval $(call BuildPackage,bpfc))
 $(eval $(call BuildPackage,bpfc-programs))
+$(eval $(call BuildPackage,bpfc-flowmon))

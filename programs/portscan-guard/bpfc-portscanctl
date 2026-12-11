@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # bpfc-portscanctl -- shell-only status and runtime control for portscan-guard bpfc.
 #
-# Install the portscan-guard bpfc file from examples/interfaces.d/eth0/ingress/10.bpfc to the appropriate interface
+# Install the portscan-guard bpfc file from examples/interfaces.d/eth0/ingress/30.bpfc to the appropriate interface
 #   subfolder in /etc/bpfc/interfaces.d/<interface>/ingress|egress
 #
 # Requires: Bash 4+, awk, sed, sort, and a Linux /proc filesystem.  It calls
@@ -59,7 +59,7 @@ length, the two a packet is checked against. For an address, `unblock` and
 `clear` act on the address's /32 entry and on the configured prefix holding it.
 
 UDP replies are trusted only with the egress program installed on the same
-interface (examples/interfaces.d/eth0/egress/10.bpfc).
+interface (examples/interfaces.d/eth0/egress/30.bpfc).
 USAGE
 }
 
