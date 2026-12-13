@@ -1,0 +1,1026 @@
+# portscan-guard.bpfc (/usr/share/bpfc/portscan-guard)
+#
+# Defensive IPv4 TCP/UDP port-scan heuristic for bpfc. The program attached to
+# an interface is a short file written by bpfc-portscan-gen: the settings and
+# port lists for that interface as consts and a define, then an include of
+# this file. Every const below has a default.
+#
+# Scope:
+#   * TCP: records initial SYNs only (SYN without ACK).
+#   * UDP: records the first observed packet for each source/protocol/
+#     destination-port tuple during the scan window; UDP has no connection
+#     handshake, so this is an inferred service-contact record.
+#   * UDP replies: with the companion egress program (portscan-guard-egress.bpfc) on the
+#     same interface, a UDP packet that answers a flow this side sent within
+#     the UDP timeout (remote address, remote port and local port all match)
+#     is trusted: it is not scored and passes even while its source is
+#     blocked. DNS, NTP and similar answers arrive at a new local port for
+#     each query and would otherwise look like a scan. Without the egress
+#     program nothing is trusted and UDP is scored as before.
+#   * Sources are tracked per IPv4 prefix: every address in the same
+#     /PREFIX (PS_CFG key 5, 1..32, default DEFAULT_PREFIX = 32) shares one
+#     score, one service list and one block. With /24, a scan spread over
+#     198.51.100.1, .2, .3 ... adds up as if one host sent it, and the whole
+#     198.51.100.0/24 is blocked. /32 tracks each address on its own.
+#   * A "new service" is a distinct {source prefix, protocol, destination port}
+#     contact that has not been observed during WINDOW seconds. Many hosts of
+#     one prefix reaching the same port (clients behind a NAT pool reaching a
+#     web server) count that port once.
+#   * Each new service contact contributes a risk weight: 1 for ordinary
+#     ports, 2 for selected management/data/control-plane ports, and 3 for a
+#     short list of rarely legitimate, high-risk administration/data services.
+#     These built-in weights apply to TCP and UDP alike.
+#   * Instant ports: a TCP SYN to a port nobody legitimately uses from outside
+#     (built in: telnet 23 and 2323, rexec/rlogin/rsh 512-514, the old test
+#     services 7, 9, 13, 17, 19, finger 79, Android debug 5555, the Huawei and
+#     Realtek router exploits 37215 and 52869, backdoor defaults 4444, 1337,
+#     31337) blocks that one address (/32) at once, without waiting for the
+#     threshold, in drop and reset modes. It never blocks the whole prefix: a
+#     forged packet can carry any source address, so one packet must not be
+#     able to take out a /24. The contact also adds its weight (3) to the
+#     prefix's score as usual.
+#   * Port table (PS_PORT): overrides the built-in weight of a protocol/port,
+#     for all interfaces or for one, at runtime: a weight 0..65535 (0 = not
+#     scored, for a port this host serves), optionally instant (TCP or UDP).
+#     Managed with `bpfc-portscanctl port add|del|list`.
+#   * Allowlist (PS_ALLOW): sources in these prefixes are never scored or
+#     blocked, manual and fail2ban blocks included. Put DNS resolvers, routing
+#     peers, management and monitoring networks here, so forged packets
+#     carrying their addresses cannot get them blocked.
+#     Managed with `bpfc-portscanctl allow add|del|list`.
+#   * Port voting: ports that offenders contact are ranked, and a contact to a
+#     port many offenders wanted weighs more. An offender is a source whose
+#     score crossed the threshold, that made an instant-port contact, or that
+#     is blocked (by the guard, by hand or by fail2ban). Each tracked source
+#     keeps its last HISTORY contacts (PS_HIST, 8/16/32, the address of each
+#     included); when it becomes an offender, every contact of that history
+#     still within the scan window votes for its port, and so does each
+#     contact it makes afterwards. A vote is one offending address, one port,
+#     one day (PS_VSEEN): a scanner hammering a port counts once. Votes are
+#     kept per day (PS_VOTE) and counted over the last PS_VCFG[0] days
+#     (default 7, at most 14). A new contact to a port with at least START
+#     (PS_VCFG[1], default 8) votes weighs +1 more, +2 from 2*START, +3 from
+#     4*START, ... up to the cap (PS_VCFG[2], default 3; 0 turns the bonus
+#     off). The cap keeps a highly voted port a signal, not a verdict: forged
+#     sources can vote too.
+#   * Ports outside voting (no votes, no bonus): TCP 22, TCP 443 and UDP 443
+#     always; ports with weight 0 (a port this host serves); the ports the
+#     generator was given with --served or --no-vote; port-table entries with
+#     the no-vote flag (`bpfc-portscanctl vote exclude add`).
+#
+# Keys: NET is the source address with the host bits cleared (host order),
+# PLEN the prefix length it was taken with. SRC = (PLEN << 32) | NET names one
+# tracked source: 0x18c6336400 is 198.51.100.0/24, 0x20c6336407 is
+# 198.51.100.7/32. Keeping PLEN in the keys keeps state recorded under one
+# prefix length apart from state recorded under another.
+#
+# Maps:
+#   PS_FLOW  key=(NET << 32) | (PLEN << 24) | (proto << 16) | destination port;
+#            value=last observed CLOCK_MONOTONIC second for that tuple.
+#            It is atomically exchanged to claim a first contact safely.
+#   PS_SCORE key=(PLEN << 58) | ((floor(monotonic-second / WINDOW) & 0x3ffffff)
+#            << 32) | NET; value=atomic weighted score for that fixed
+#            scan-time bucket (the bucket number wraps after 2^26 windows).
+#   PS_LAST  key=SRC; value=(last observation second << 32) |
+#            (protocol << 16) | destination port.
+#   PS_LASTIP  key=SRC; value=the address within the prefix that sent that contact.
+#   PS_BLOCK   key=SRC; value=block-until CLOCK_MONOTONIC second (0=not enforced).
+#              A packet is checked against its /32 entry and its /PREFIX entry,
+#              so manual host blocks keep working under any prefix length.
+#   PS_BACKOFF key=SRC; value=exponential backoff level during active enforcement.
+#   PS_UDPOUT  key=(remote IPv4 << 32) | (remote port << 16) | local port;
+#              value=second of the last outgoing UDP packet of that flow.
+#              Written by the egress program, only read here.
+#   PS_LIMIT   key=0; value=maximum enforcement duration seconds.
+#   PS_CFG     array: 0 threshold; 1 base enforcement duration seconds; 2 debug logging;
+#              3 scan window seconds; 4 enforcement mode (0 monitor, 1 drop, 2 reset);
+#              5 source prefix length (1..32; 0 or out of range = DEFAULT_PREFIX);
+#              6 UDP timeout seconds: how long after the last outgoing packet
+#                of a flow its replies are trusted (0 = DEFAULT_UDP_TIMEOUT).
+#   PS_STATS   array: 0 new distinct services; 1 enforcement entries issued;
+#            2 enforcement packets (dropped or TCP-reset);
+#            3 TCP SYNs observed; 4 UDP packets observed (untrusted);
+#            5 trusted UDP replies passed; 6 instant-port contacts (in any
+#            mode; in drop/reset each one blocks its address);
+#            7 allowlisted packets passed.
+#   PS_PORT  key=(ifindex << 32) | (protocol << 16) | port, ifindex 0 = all
+#            interfaces (the interface's own entry wins); value=0x20000
+#            (weight present) | 0x10000 (instant) | 0x40000 (no vote) |
+#            weight. Without 0x20000 the weight and instant setting come
+#            from the generated lists, then the built-in ones.
+#   PS_ALLOW longest-prefix-match table of allowlisted IPv4 prefixes.
+#   PP       a protocol/port pair as (TCP ? 1 : 0) << 16 | port (17 bits).
+#   PS_HIST  key=(SRC << 5) | slot; value=(address << 32) | (PP << 15) |
+#            (monotonic minute & 0x7fff): the source's recent contacts.
+#   PS_HIDX  key=SRC; value=count of history entries written (slot = count
+#            modulo HISTORY).
+#   PS_VSEEN key=(address << 17) | PP; value=day + 1 of its last vote.
+#   PS_VOTE  key=((day & 0xffff) << 17) | PP; value=votes that day. A day is
+#            86400 monotonic seconds.
+#   PS_VCFG  array: 0 vote days (1..14, 0 = 7); 1 START, votes for +1 (0 = 8);
+#            2 bonus cap + 1 (1..9: 1 = no bonus; 0 = the default, 3).
+#   PS_VSTATS array: 0 votes cast; 1 history reviews (a source becoming an
+#            offender); 2 bonus points added to scores.
+#
+# The generic hash maps are 10,000-entry LRU maps. PS_FLOW, PS_SCORE,
+# PS_BACKOFF, and PS_LIMIT are bounded operational state, not a forensic event
+# store. PS_LIMIT is read under fixed key 0 and is initialized on first use.
+#
+# IMPORTANT: Start in monitor mode (the default), tune the threshold for the
+# environment, then set PS_CFG key 4 to 1 for silent drops or 2 for TCP RST/ACK
+# responses to qualifying TCP SYNs. Use bpfc-portscanctl to inspect and update
+# runtime settings.
+#
+# Choosing a prefix: a shorter prefix catches scans spread over more addresses
+# but also adds up every legitimate host in it, and blocks all of them
+# together. Raise the threshold when shortening it, and prefer /24 or longer
+# for sources on the Internet. A change applies to the next packet; state
+# recorded under the old length stays in the maps until it ages out, and its
+# blocks are no longer enforced (except /32 entries).
+
+when defined(DEFAULT_THRESHOLD);
+otherwise;
+const DEFAULT_THRESHOLD 12;
+end-when;
+when defined(DEFAULT_BLOCK_SECS);
+otherwise;
+const DEFAULT_BLOCK_SECS 900;
+end-when;
+when defined(DEFAULT_MAX_BLOCK_SECS);
+otherwise;
+const DEFAULT_MAX_BLOCK_SECS 86400;
+end-when;
+when defined(DEFAULT_WINDOW);
+otherwise;
+const DEFAULT_WINDOW 60;
+end-when;
+when defined(DEFAULT_PREFIX);
+otherwise;
+const DEFAULT_PREFIX 32;
+end-when;
+when defined(DEFAULT_UDP_TIMEOUT);
+otherwise;
+const DEFAULT_UDP_TIMEOUT 60;
+end-when;
+when defined(HISTORY);
+otherwise;
+const HISTORY 16;
+end-when;
+# The history ring is indexed with a mask: HISTORY must be 8, 16 or 32.
+when $HISTORY == 8;
+const HISTORY_MASK 7;
+otherwise;
+when $HISTORY == 16;
+const HISTORY_MASK 15;
+otherwise;
+when $HISTORY == 32;
+const HISTORY_MASK 31;
+otherwise;
+const HISTORY_MASK $HISTORY_must_be_8_16_or_32;
+end-when;
+end-when;
+end-when;
+
+array-map PS_CFG 8;
+array-map PS_STATS 8;
+array-map PS_VCFG 4;
+array-map PS_VSTATS 4;
+hash-map PS_UDPOUT 65536;
+hash-map PS_PORT 4096;
+prefix-map PS_ALLOW 4096;
+hash-map PS_HIST 65536;
+hash-map PS_HIDX 16384;
+hash-map PS_VSEEN 65536;
+hash-map PS_VOTE 65536;
+
+# Send a TCP RST/ACK that a normal client generally interprets as a closed port.
+# The incoming SYN is rewritten in place and returned on the same interface.
+# It works for IPv4 TCP SYNs with no payload; TCP options are retained as NOPs.
+# SYNs carrying TCP Fast Open data fall back to drop because a RST must not carry
+# the original payload. This is a response mode, not a guarantee of concealment.
+define tcp-port-closed;
+  decl R_SRCMAC_$UNIQUE 8;
+  decl R_DSTMAC_$UNIQUE 8;
+  decl R_IPDST_$UNIQUE 4;
+  decl R_SPORT_$UNIQUE 2;
+  decl R_DPORT_$UNIQUE 2;
+  decl R_ACK_$UNIQUE 4;
+  decl R_PAYLEN_$UNIQUE 2;
+  decl R_L4_$UNIQUE 2;
+  decl R_OFF_$UNIQUE 2;
+  decl R_HLEN_$UNIQUE 1;
+  decl R_IFINDEX_$UNIQUE 4;
+
+  get payload-len R_PAYLEN_$UNIQUE;
+  if R_PAYLEN_$UNIQUE eq 0;
+    get src-mac R_SRCMAC_$UNIQUE;
+    get dst-mac R_DSTMAC_$UNIQUE;
+    get ip-dst R_IPDST_$UNIQUE;
+    get tcp-src R_SPORT_$UNIQUE;
+    get tcp-dst R_DPORT_$UNIQUE;
+    get tcp-seq R_ACK_$UNIQUE;
+    calc add R_ACK_$UNIQUE 1;
+    get l4-off R_L4_$UNIQUE;
+
+    # Reverse L2, L3, and L4 addressing. IP-address setters also maintain
+    # the IPv4 checksum; recalc-tcp-csum below covers all TCP changes.
+    set dst-mac %R_SRCMAC_$UNIQUE;
+    set src-mac %R_DSTMAC_$UNIQUE;
+    set ip-src %R_IPDST_$UNIQUE;
+    set ip-dst %IP;
+    set tcp-src %R_DPORT_$UNIQUE;
+    set tcp-dst %R_SPORT_$UNIQUE;
+
+    # RST|ACK, sequence 0, acknowledgement SYN.sequence + 1, window 0.
+    # TCP source/destination ports occupy bytes 0..3. Preserve the swapped
+    # ports written above; sequence number begins at byte 4.
+    set val R_OFF_$UNIQUE %R_L4_$UNIQUE;
+    calc add R_OFF_$UNIQUE 4;
+    set bytes %R_OFF_$UNIQUE 4 0;
+    calc add R_OFF_$UNIQUE 4;
+    set bytes %R_OFF_$UNIQUE 4 %R_ACK_$UNIQUE;
+    calc add R_OFF_$UNIQUE 5;
+    set bytes %R_OFF_$UNIQUE 1 0x14;
+    calc add R_OFF_$UNIQUE 1;
+    set bytes %R_OFF_$UNIQUE 2 0;
+
+    # Keep the existing TCP header length but neutralize SYN options as NOPs.
+    get tcp-hlen R_HLEN_$UNIQUE;
+    if R_HLEN_$UNIQUE gt 20;
+      calc sub R_HLEN_$UNIQUE 20;
+      set val R_OFF_$UNIQUE %R_L4_$UNIQUE;
+      calc add R_OFF_$UNIQUE 20;
+      fill-bytes %R_OFF_$UNIQUE %R_HLEN_$UNIQUE 1;
+    end-if;
+    recalc-tcp-csum;
+    # These values are no longer needed after the packet rewrite. Releasing
+    # them keeps two possible response sites within bpfc's eBPF stack budget.
+    free R_SRCMAC_$UNIQUE;
+    free R_DSTMAC_$UNIQUE;
+    free R_IPDST_$UNIQUE;
+    free R_SPORT_$UNIQUE;
+    free R_DPORT_$UNIQUE;
+    free R_ACK_$UNIQUE;
+    free R_PAYLEN_$UNIQUE;
+    free R_L4_$UNIQUE;
+    free R_OFF_$UNIQUE;
+    free R_HLEN_$UNIQUE;
+    when $XDP;
+      tx;
+    otherwise;
+      get skb-ifindex R_IFINDEX_$UNIQUE;
+      redirect %R_IFINDEX_$UNIQUE egress;
+    end-when;
+  end-if;
+  # Fast Open (or malformed) SYN with data: retain safe silent-drop behavior.
+  drop;
+end-define;
+
+# The contact's port policy, into WEIGHT (the weight) and POLICY (1 instant,
+# 2 weight found, 4 no vote). Order: the port table for this interface, then
+# for all interfaces; the generated lists (ps-local-policy); the built-in
+# lists. CPROTO/CPORT hold the contact, CPP its PP; VKEY, VVAL are scratch.
+define ps-port-policy;
+  set val VKEY %CPROTO;
+  calc lsh VKEY 16;
+  calc or VKEY %CPORT;
+  get skb-ifindex VVAL;
+  calc lsh VVAL 32;
+  calc or VVAL %VKEY;
+  get map PS_PORT %VVAL WEIGHT;
+  if WEIGHT eq 0;
+    get map PS_PORT %VKEY WEIGHT;
+  end-if;
+  set val POLICY %WEIGHT;
+  calc rsh POLICY 16;
+  calc and POLICY 7;
+  calc and WEIGHT 0xffff;
+  set val VVAL %POLICY;
+  calc and VVAL 2;
+  if VVAL eq 0;
+    # No weight in the table: the generated lists, then the built-in ones.
+    set val WEIGHT 1;
+    when defined(PS_LOCAL_POLICY);
+      ps-local-policy;
+    end-when;
+    set val VVAL %POLICY;
+    calc and VVAL 2;
+    if VVAL eq 0;
+      if CPROTO eq 6;
+        # Instant ports (TCP): no legitimate client from outside.
+        if CPORT eq 23;
+          calc or POLICY 1;
+        end-if;
+        if CPORT eq 2323;
+          calc or POLICY 1;
+        end-if;
+        if CPORT ge 512;
+          if CPORT le 514;
+            calc or POLICY 1;
+          end-if;
+        end-if;
+        if CPORT eq 7;
+          calc or POLICY 1;
+        end-if;
+        if CPORT eq 9;
+          calc or POLICY 1;
+        end-if;
+        if CPORT eq 13;
+          calc or POLICY 1;
+        end-if;
+        if CPORT eq 17;
+          calc or POLICY 1;
+        end-if;
+        if CPORT eq 19;
+          calc or POLICY 1;
+        end-if;
+        if CPORT eq 79;
+          calc or POLICY 1;
+        end-if;
+        if CPORT eq 5555;
+          calc or POLICY 1;
+        end-if;
+        if CPORT eq 37215;
+          calc or POLICY 1;
+        end-if;
+        if CPORT eq 52869;
+          calc or POLICY 1;
+        end-if;
+        if CPORT eq 4444;
+          calc or POLICY 1;
+        end-if;
+        if CPORT eq 1337;
+          calc or POLICY 1;
+        end-if;
+        if CPORT eq 31337;
+          calc or POLICY 1;
+        end-if;
+        set val VVAL %POLICY;
+        calc and VVAL 1;
+        if VVAL ne 0;
+          set val WEIGHT 3;
+        end-if;
+      end-if;
+      # Tier 3 (total score 3): legacy/unauthenticated or high-risk service
+      # interfaces that are rarely expected from arbitrary external clients.
+      if CPORT eq 23;
+        set val WEIGHT 3;
+      end-if;
+      if CPORT eq 2375;
+        set val WEIGHT 3;
+      end-if;
+      if CPORT eq 2376;
+        set val WEIGHT 3;
+      end-if;
+      if CPORT eq 4243;
+        set val WEIGHT 3;
+      end-if;
+      if CPORT eq 5984;
+        set val WEIGHT 3;
+      end-if;
+      if CPORT eq 8291;
+        set val WEIGHT 3;
+      end-if;
+      # Industrial control: Modbus, Siemens S7, DNP3, EtherNet/IP.
+      if CPORT eq 502;
+        set val WEIGHT 3;
+      end-if;
+      if CPORT eq 102;
+        set val WEIGHT 3;
+      end-if;
+      if CPORT eq 20000;
+        set val WEIGHT 3;
+      end-if;
+      if CPORT eq 44818;
+        set val WEIGHT 3;
+      end-if;
+      if CPORT eq 6379;
+        set val WEIGHT 3;
+      end-if;
+      if CPORT eq 11211;
+        set val WEIGHT 3;
+      end-if;
+
+      # Tier 2 (total score 2): commonly targeted management, file-sharing,
+      # orchestration, database, cache, and infrastructure service ports.
+      if CPORT eq 22;
+        set val WEIGHT 2;
+      end-if;
+      if CPORT eq 111;
+        set val WEIGHT 2;
+      end-if;
+      if CPORT eq 135;
+        set val WEIGHT 2;
+      end-if;
+      if CPORT eq 139;
+        set val WEIGHT 2;
+      end-if;
+      if CPORT eq 161;
+        set val WEIGHT 2;
+      end-if;
+      if CPORT eq 445;
+        set val WEIGHT 2;
+      end-if;
+      if CPORT eq 1433;
+        set val WEIGHT 2;
+      end-if;
+      if CPORT eq 1521;
+        set val WEIGHT 2;
+      end-if;
+      if CPORT eq 2049;
+        set val WEIGHT 2;
+      end-if;
+      if CPORT eq 2379;
+        set val WEIGHT 2;
+      end-if;
+      if CPORT eq 3306;
+        set val WEIGHT 2;
+      end-if;
+      if CPORT eq 3389;
+        set val WEIGHT 2;
+      end-if;
+      if CPORT eq 5432;
+        set val WEIGHT 2;
+      end-if;
+      if CPORT eq 5900;
+        set val WEIGHT 2;
+      end-if;
+      if CPORT eq 5985;
+        set val WEIGHT 2;
+      end-if;
+      if CPORT eq 5986;
+        set val WEIGHT 2;
+      end-if;
+      if CPORT eq 6443;
+        set val WEIGHT 2;
+      end-if;
+      if CPORT eq 7547;
+        set val WEIGHT 2;
+      end-if;
+      if CPORT eq 9200;
+        set val WEIGHT 2;
+      end-if;
+      if CPORT eq 10250;
+        set val WEIGHT 2;
+      end-if;
+      if CPORT eq 27017;
+        set val WEIGHT 2;
+      end-if;
+    end-if;
+  end-if;
+  # Outside voting: TCP 22, TCP/UDP 443, and weight 0 (a served port).
+  if CPORT eq 443;
+    calc or POLICY 4;
+  end-if;
+  if CPORT eq 22;
+    if CPROTO eq 6;
+      calc or POLICY 4;
+    end-if;
+  end-if;
+  if WEIGHT eq 0;
+    calc or POLICY 4;
+  end-if;
+end-define;
+
+# One vote: address %$ADDR for port %$PP, once per address, port and day.
+define ps-vote ADDR PP;
+  set val VKEY $ADDR;
+  calc lsh VKEY 17;
+  calc or VKEY $PP;
+  set val VVAL %DAY;
+  calc add VVAL 1;
+  calc-map xchg PS_VSEEN %VKEY %VVAL VOLD;
+  if VOLD ne %VVAL;
+    set val VKEY %DAY;
+    calc and VKEY 0xffff;
+    calc lsh VKEY 17;
+    calc or VKEY $PP;
+    calc-map add PS_VOTE %VKEY 1;
+    calc-map add PS_VSTATS 0 1;
+  end-if;
+end-define;
+
+# The source just became an offender: each contact of its history that is
+# still within the scan window votes for its port.
+define ps-review;
+  decl H_KEY 8;
+  decl H_E 8;
+  decl H_ADDR 8;
+  decl H_PP 8;
+  decl H_AGE 8;
+  decl H_MAX 8;
+  calc-map add PS_VSTATS 1 1;
+  set val H_MAX %WINDOW;
+  calc div H_MAX 60;
+  calc add H_MAX 1;
+  repeat $HISTORY as I;
+    set val H_KEY %SRC;
+    calc lsh H_KEY 5;
+    calc or H_KEY $I;
+    get map PS_HIST %H_KEY H_E;
+    if H_E ne 0;
+      set val H_AGE %NOW;
+      calc div H_AGE 60;
+      calc sub H_AGE %H_E;
+      calc and H_AGE 0x7fff;
+      if H_AGE le %H_MAX;
+        set val H_ADDR %H_E;
+        calc rsh H_ADDR 32;
+        set val H_PP %H_E;
+        calc rsh H_PP 15;
+        calc and H_PP 0x1ffff;
+        ps-vote %H_ADDR %H_PP;
+      end-if;
+    end-if;
+  end-repeat;
+  free H_KEY;
+  free H_E;
+  free H_ADDR;
+  free H_PP;
+  free H_AGE;
+  free H_MAX;
+end-define;
+
+# Score the contact (CPROTO/CPORT, policy in WEIGHT/POLICY). Sets REVIEW when
+# the source becomes an offender here, and VERDICT (drop) or RESPOND (TCP
+# reset) when it is to be blocked; the caller acts on them after the review.
+define track-service;
+  decl KEY 8;
+  decl RECORD 8;
+  decl FLOWLAST 8;
+  decl AGE 8;
+  decl SCORE_KEY 8;
+  decl SCORE_OLD 8;
+  decl SCORE 8;
+  decl UNTIL 8;
+  decl TMP 8;
+
+  # A source-centric tuple is used deliberately: varying TCP source ports or
+  # retransmitted SYNs do not inflate the distinct-service score. The source
+  # is the prefix, so hosts of one prefix share their tuples.
+  set val KEY %NET;
+  calc lsh KEY 32;
+  set val TMP %PLEN;
+  calc lsh TMP 24;
+  calc or KEY %TMP;
+  set val TMP %CPROTO;
+  calc lsh TMP 16;
+  calc or KEY %TMP;
+  calc or KEY %CPORT;
+
+  # PS_LAST is the status-view record: monotonic second, protocol, target port.
+  # PS_LASTIP keeps which address of the prefix sent it.
+  set val RECORD %NOW;
+  calc lsh RECORD 32;
+  calc or RECORD %TMP;
+  calc or RECORD %CPORT;
+  set map PS_LAST %SRC %RECORD;
+  set map PS_LASTIP %SRC %IP;
+
+  # History for voting: (address, PP, minute) in the source's ring, unless
+  # the port is outside voting or this repeats the latest entry (a SYN
+  # retransmitted, a UDP stream).
+  set val TMP %POLICY;
+  calc and TMP 4;
+  if TMP eq 0;
+    set val RECORD %IP;
+    calc lsh RECORD 17;
+    calc or RECORD %CPP;
+    calc-map add PS_HIDX %SRC 0 AGE;
+    set val SCORE_KEY %AGE;
+    calc sub SCORE_KEY 1;
+    calc and SCORE_KEY $HISTORY_MASK;
+    set val TMP %SRC;
+    calc lsh TMP 5;
+    calc or SCORE_KEY %TMP;
+    get map PS_HIST %SCORE_KEY FLOWLAST;
+    calc rsh FLOWLAST 15;
+    if AGE eq 0;
+      set val FLOWLAST 0;
+    end-if;
+    if FLOWLAST ne %RECORD;
+      calc lsh RECORD 15;
+      set val SCORE %NOW;
+      calc div SCORE 60;
+      calc and SCORE 0x7fff;
+      calc or RECORD %SCORE;
+      calc-map add PS_HIDX %SRC 1 AGE;
+      calc and AGE $HISTORY_MASK;
+      calc or AGE %TMP;
+      set map PS_HIST %AGE %RECORD;
+    end-if;
+  end-if;
+
+  # Atomically claim/refresh the tuple's observation time. xchg returns the
+  # previous timestamp, so parallel packets for the same tuple cannot all claim
+  # that the tuple was new.
+  calc-map xchg PS_FLOW %KEY %NOW FLOWLAST;
+
+  # Count a tuple only once per window. A missing map entry counts as new even
+  # during the first DEFAULT_WINDOW seconds after system boot.
+  if FLOWLAST eq 0;
+    set val AGE %WINDOW;
+  else;
+    set val AGE %NOW;
+    calc sub AGE %FLOWLAST;
+  end-if;
+  # Weight 0 (a port this host serves): recorded but never scored.
+  if WEIGHT eq 0;
+    set val AGE 0;
+  end-if;
+  if AGE ge %WINDOW;
+    calc-map add PS_STATS 0 1;
+
+    # Voting bonus: votes for this port over the last vote days. START votes
+    # give +1, 2*START +2, 4*START +3, ... up to the cap.
+    set val TMP %POLICY;
+    calc and TMP 4;
+    if TMP eq 0;
+      decl V_DAYS 8;
+      decl V_SUM 8;
+      decl V_T 8;
+      decl V_CAP 8;
+      get map PS_VCFG 2 V_CAP;
+      if V_CAP eq 0;
+        set val V_CAP 4;
+      end-if;
+      calc sub V_CAP 1;
+      if V_CAP gt 8;
+        set val V_CAP 8;
+      end-if;
+      if V_CAP ne 0;
+        get map PS_VCFG 0 V_DAYS;
+        if V_DAYS eq 0;
+          set val V_DAYS 7;
+        end-if;
+        if V_DAYS gt 14;
+          set val V_DAYS 14;
+        end-if;
+        set val V_SUM 0;
+        repeat %V_DAYS max 14 as D;
+          set val SCORE_KEY %DAY;
+          calc sub SCORE_KEY $D;
+          calc and SCORE_KEY 0xffff;
+          calc lsh SCORE_KEY 17;
+          calc or SCORE_KEY %CPP;
+          get map PS_VOTE %SCORE_KEY V_T;
+          calc add V_SUM %V_T;
+        end-repeat;
+        get map PS_VCFG 1 V_T;
+        if V_T eq 0;
+          set val V_T 8;
+        end-if;
+        set val SCORE 0;
+        repeat 8;
+          if SCORE lt %V_CAP;
+            if V_SUM ge %V_T;
+              calc add SCORE 1;
+              calc lsh V_T 1;
+            end-if;
+          end-if;
+        end-repeat;
+        if SCORE ne 0;
+          calc add WEIGHT %SCORE;
+          calc-map add PS_VSTATS 2 %SCORE;
+        end-if;
+      end-if;
+      free V_DAYS;
+      free V_SUM;
+      free V_T;
+      free V_CAP;
+    end-if;
+
+    # The score key includes a fixed WINDOW-sized time bucket. This permits an
+    # atomic per-source update without a get-map/set-map race on a shared score.
+    # Scores reset at the next bucket boundary (rather than after a rolling
+    # quiet period), so a scan split exactly across a boundary can be less visible.
+    set val SCORE_KEY %NOW;
+    calc div SCORE_KEY %WINDOW;
+    calc and SCORE_KEY 0x3ffffff;
+    calc lsh SCORE_KEY 32;
+    calc or SCORE_KEY %NET;
+    set val SCORE %PLEN;
+    calc lsh SCORE 58;
+    calc or SCORE_KEY %SCORE;
+    calc-map add PS_SCORE %SCORE_KEY %WEIGHT SCORE_OLD;
+    set val SCORE %SCORE_OLD;
+    calc add SCORE %WEIGHT;
+
+    if SCORE ge %THRESHOLD;
+      if SCORE_OLD lt %THRESHOLD;
+        # Just became an offender: its history votes (after this define).
+        set val REVIEW 1;
+      else;
+        # Already an offender (monitor mode): this contact votes.
+        set val TMP %POLICY;
+        calc and TMP 4;
+        if TMP eq 0;
+          ps-vote %IP %CPP;
+        end-if;
+      end-if;
+      if MODE ne 0;
+        # The initial entry uses the configured base duration, bounded by max.
+        set val UNTIL %NOW;
+        if BLOCK_SECS ge %MAX_BLOCK_SECS;
+          calc add UNTIL %MAX_BLOCK_SECS;
+        else;
+          calc add UNTIL %BLOCK_SECS;
+        end-if;
+        set map PS_BLOCK %SRC %UNTIL;
+        set map PS_BACKOFF %SRC 0;
+        calc-map add PS_STATS 1 1;
+        if LOG ne 0;
+          debug-log ps_enforced;
+        end-if;
+        set val VERDICT 1;
+      else;
+        # Weighted increments can cross a threshold without equaling it.
+        # Log only on the first crossing during the current score window.
+        if SCORE_OLD lt %THRESHOLD;
+          if LOG ne 0;
+            debug-log ps_suspect;
+          end-if;
+        end-if;
+      end-if;
+    end-if;
+  end-if;
+
+  # Instant port: block this address (/32, never the prefix) now. In monitor
+  # mode it is only counted. Either way the source is an offender.
+  set val TMP %POLICY;
+  calc and TMP 1;
+  if TMP ne 0;
+    calc-map add PS_STATS 6 1;
+    set val REVIEW 1;
+    if MODE ne 0;
+      set val KEY 32;
+      calc lsh KEY 32;
+      calc or KEY %IP;
+      set val UNTIL %NOW;
+      if BLOCK_SECS ge %MAX_BLOCK_SECS;
+        calc add UNTIL %MAX_BLOCK_SECS;
+      else;
+        calc add UNTIL %BLOCK_SECS;
+      end-if;
+      set map PS_BLOCK %KEY %UNTIL;
+      set map PS_BACKOFF %KEY 0;
+      calc-map add PS_STATS 1 1;
+      if LOG ne 0;
+        debug-log ps_instant;
+      end-if;
+      set val VERDICT 1;
+    end-if;
+  end-if;
+
+  # Mode 2 answers a TCP SYN with a reset instead of dropping it silently.
+  if VERDICT ne 0;
+    if MODE eq 2;
+      if CPROTO eq 6;
+        set val RESPOND 1;
+      end-if;
+    end-if;
+  end-if;
+  free KEY;
+  free RECORD;
+  free FLOWLAST;
+  free AGE;
+  free SCORE_KEY;
+  free SCORE_OLD;
+  free SCORE;
+  free UNTIL;
+  free TMP;
+end-define;
+
+# This guard occurs before protocol classification. A blocked source therefore
+# has all IPv4 traffic dropped until its block expiry, not merely TCP/UDP scans.
+match ip;
+  # Allowlisted sources are never scored or blocked.
+  match ip-src in PS_ALLOW;
+    calc-map add PS_STATS 7 1;
+    continue;
+  end-match;
+
+  decl NOW 8;
+  decl IP 4;
+  decl PLEN 8;
+  decl NET 8;
+  decl SRC 8;
+  decl BKEY 8;
+  decl HOST_UNTIL 8;
+  decl THRESHOLD 8;
+  decl BLOCK_SECS 8;
+  decl MAX_BLOCK_SECS 8;
+  decl WINDOW 8;
+  decl LOG 8;
+  decl MODE 8;
+  decl BLOCK_UNTIL 8;
+  decl BACKOFF_OLD 8;
+  decl BACKOFF_LEVEL 8;
+  decl ENFORCE_SECS 8;
+  decl RESPOND 1;
+  decl BLOCK_TCP_FLAGS 1;
+  decl VERDICT 1;
+  decl REVIEW 1;
+  decl CPROTO 8;
+  decl CPORT 8;
+  decl CPP 8;
+  decl WEIGHT 8;
+  decl POLICY 8;
+  decl DAY 8;
+  decl VKEY 8;
+  decl VVAL 8;
+  decl VOLD 8;
+
+  set val RESPOND 0;
+  set val VERDICT 0;
+  set val REVIEW 0;
+  set val CPROTO 0;
+  get time NOW;
+  calc div NOW 1000000000;
+  set val DAY %NOW;
+  calc div DAY 86400;
+  get ip-src IP;
+
+  # Initialize deployable defaults only if the respective config cell is zero.
+  # PS_CFG[2] and PS_CFG[4] intentionally remain zero by default (no tracing,
+  # monitor-only behavior).
+  get map PS_CFG 0 THRESHOLD;
+  if THRESHOLD eq 0;
+    set val THRESHOLD $DEFAULT_THRESHOLD;
+    set map PS_CFG 0 %THRESHOLD;
+  end-if;
+  get map PS_CFG 1 BLOCK_SECS;
+  if BLOCK_SECS eq 0;
+    set val BLOCK_SECS $DEFAULT_BLOCK_SECS;
+    set map PS_CFG 1 %BLOCK_SECS;
+  end-if;
+  get map PS_LIMIT 0 MAX_BLOCK_SECS;
+  if MAX_BLOCK_SECS eq 0;
+    set val MAX_BLOCK_SECS $DEFAULT_MAX_BLOCK_SECS;
+    set map PS_LIMIT 0 %MAX_BLOCK_SECS;
+  end-if;
+  get map PS_CFG 2 LOG;
+  get map PS_CFG 3 WINDOW;
+  if WINDOW eq 0;
+    set val WINDOW $DEFAULT_WINDOW;
+    set map PS_CFG 3 %WINDOW;
+  end-if;
+  get map PS_CFG 4 MODE;
+
+  # A UDP reply to a flow the egress program saw leave within the timeout is
+  # trusted: hand it on unscored, before the block check. Its key, read from
+  # the reply itself, is the one egress stored with "pack reverse".
+  match udp;
+    decl UDP_KEY 8;
+    decl UDP_SEEN 8;
+    decl UDP_TIMEOUT 8;
+    pack UDP_KEY ip-src src-port dst-port;
+    get map PS_UDPOUT %UDP_KEY UDP_SEEN;
+    if UDP_SEEN ne 0;
+      get map PS_CFG 6 UDP_TIMEOUT;
+      if UDP_TIMEOUT eq 0;
+        set val UDP_TIMEOUT $DEFAULT_UDP_TIMEOUT;
+      end-if;
+      calc add UDP_SEEN %UDP_TIMEOUT;
+      if NOW lt %UDP_SEEN;
+        calc-map add PS_STATS 5 1;
+        continue;
+      end-if;
+    end-if;
+    free UDP_KEY;
+    free UDP_SEEN;
+    free UDP_TIMEOUT;
+  end-match;
+
+  get map PS_CFG 5 PLEN;
+  if PLEN eq 0;
+    set val PLEN $DEFAULT_PREFIX;
+  end-if;
+  if PLEN gt 32;
+    set val PLEN $DEFAULT_PREFIX;
+  end-if;
+
+  # NET = IP with its host bits cleared; SRC names the tracked prefix.
+  # HOST_UNTIL holds the shift (32 - PLEN) until it is used for a block time.
+  set val HOST_UNTIL 32;
+  calc sub HOST_UNTIL %PLEN;
+  set val NET %IP;
+  calc rsh NET %HOST_UNTIL;
+  calc lsh NET %HOST_UNTIL;
+  set val SRC %PLEN;
+  calc lsh SRC 32;
+  calc or SRC %NET;
+
+  # The contact: a TCP SYN without ACK, or an (untrusted) UDP packet. CPP is
+  # its PP for history and votes.
+  match tcp;
+    get tcp-flags BLOCK_TCP_FLAGS;
+    calc and BLOCK_TCP_FLAGS 0x12;
+    if BLOCK_TCP_FLAGS eq 0x02;
+      set val CPROTO 6;
+      get tcp-dst CPORT;
+    end-if;
+  end-match;
+  match udp;
+    set val CPROTO 17;
+    get udp-dst CPORT;
+  end-match;
+  if CPROTO ne 0;
+    set val CPP %CPORT;
+    if CPROTO eq 6;
+      calc or CPP 0x10000;
+    end-if;
+    ps-port-policy;
+  end-if;
+
+  # Enforce the later-expiring of the prefix's block and the address's own
+  # /32 block (a manual `block` of one host, or state from a /32 setting).
+  set val BKEY %SRC;
+  get map PS_BLOCK %SRC BLOCK_UNTIL;
+  if PLEN ne 32;
+    set val BKEY 32;
+    calc lsh BKEY 32;
+    calc or BKEY %IP;
+    get map PS_BLOCK %BKEY HOST_UNTIL;
+    if HOST_UNTIL gt %BLOCK_UNTIL;
+      set val BLOCK_UNTIL %HOST_UNTIL;
+    else;
+      set val BKEY %SRC;
+    end-if;
+  end-if;
+  if BLOCK_UNTIL ne 0;
+    if NOW lt %BLOCK_UNTIL;
+      # Exponential sliding enforcement: every later inbound packet advances
+      # PS_BACKOFF atomically. Renewals are base*2, base*4, base*8, and so on,
+      # capped by MAX_BLOCK_SECS. A fast sender reaches the cap quickly.
+      calc-map add PS_BACKOFF %BKEY 1 BACKOFF_OLD;
+      set val BACKOFF_LEVEL %BACKOFF_OLD;
+      calc add BACKOFF_LEVEL 1;
+      set val ENFORCE_SECS %BLOCK_SECS;
+      if BACKOFF_LEVEL ge 16;
+        # Bound the dynamic shift and cap extreme sustained traffic.
+        set val ENFORCE_SECS %MAX_BLOCK_SECS;
+      else;
+        calc lsh ENFORCE_SECS %BACKOFF_LEVEL;
+        if ENFORCE_SECS ge %MAX_BLOCK_SECS;
+          set val ENFORCE_SECS %MAX_BLOCK_SECS;
+        end-if;
+      end-if;
+      set val BLOCK_UNTIL %NOW;
+      calc add BLOCK_UNTIL %ENFORCE_SECS;
+      set map PS_BLOCK %BKEY %BLOCK_UNTIL;
+      calc-map add PS_STATS 2 1;
+      # A blocked source is an offender: its contact votes for the port.
+      if CPROTO ne 0;
+        set val VKEY %POLICY;
+        calc and VKEY 4;
+        if VKEY eq 0;
+          ps-vote %IP %CPP;
+        end-if;
+      end-if;
+      if LOG ne 0;
+        debug-log ps_enforced;
+      end-if;
+      if MODE eq 2;
+        match tcp;
+          get tcp-flags BLOCK_TCP_FLAGS;
+          calc and BLOCK_TCP_FLAGS 0x12;
+          if BLOCK_TCP_FLAGS eq 0x02;
+            set val RESPOND 1;
+          end-if;
+        end-match;
+        if RESPOND ne 0;
+          tcp-port-closed;
+        end-if;
+      end-if;
+      drop;
+    else;
+      # Full silence expires enforcement and starts the next incident at base.
+      set map PS_BLOCK %BKEY 0;
+      set map PS_BACKOFF %BKEY 0;
+    end-if;
+  end-if;
+
+
+  # Initial TCP connection attempts (SYN set, ACK clear) and UDP packets are
+  # scored. SYN retransmits refresh PS_FLOW/PS_LAST but do not add more than
+  # one score point per window. UDP has no handshake: its first packet per
+  # destination port in the window is a candidate contact.
+  if CPROTO ne 0;
+    if CPROTO eq 6;
+      calc-map add PS_STATS 3 1;
+    else;
+      calc-map add PS_STATS 4 1;
+    end-if;
+    track-service;
+    if REVIEW ne 0;
+      ps-review;
+    end-if;
+    if RESPOND ne 0;
+      tcp-port-closed;
+    end-if;
+    if VERDICT ne 0;
+      drop;
+    end-if;
+  end-if;
+end-match;

@@ -1,0 +1,231 @@
+#!/bin/bash
+# bpfc-portscan-gen - generate the portscan-guard programs of an interface for
+# /etc/bpfc/interfaces.d.
+#
+# The guard's logic is in /usr/share/bpfc/portscan-guard/portscan-guard.bpfc
+# (ingress) and portscan-guard-egress.bpfc (egress). The generated files hold
+# only this interface's settings and port lists, then include them, so a
+# package upgrade updates the logic without regenerating.
+#
+# Runtime settings (mode, threshold, prefix, ...) can also be changed at any
+# time with bpfc-portscanctl; the values given here are the defaults the
+# program starts from. Port lists given here are compiled in; the port table
+# (bpfc-portscanctl port / vote exclude) overrides them at runtime.
+
+set -e
+VERSION=1
+DATA=/usr/share/bpfc/portscan-guard/
+
+die()  { echo "Error: $*" >&2; exit 1; }
+
+usage() {
+cat <<EOF
+Usage: $(basename "$0") -i IF [-i IF ...] [options]
+
+Writes <outdir>/<interface>/ingress/<priority>.bpfc and egress/<priority>.bpfc.
+
+  -i, --interface IF     an interface to guard (repeat, or separate with commas)
+  -o, --outdir DIR       default /etc/bpfc/interfaces.d, or the -n namespace's (- for stdout)
+  -n, --netns NAME       write for bpfcd's network namespace NAME
+                         (/etc/bpfc/netns/NAME/interfaces.d)
+      --priority N       TC priority of both programs (default 30: after flowmon)
+      --no-egress        no egress program (UDP replies are then never trusted)
+      --programs-dir DIR where portscan-guard.bpfc is (default /usr/share/bpfc/portscan-guard)
+
+Ports (LIST: comma-separated tcp/PORT, udp/PORT or PROTO/FIRST-LAST):
+      --served LIST      services this host offers: never scored, never vote,
+                         never get a voting bonus (weight 0)
+      --no-vote LIST     scored as usual, but outside port voting
+      --instant LIST     one contact blocks the address (/32)
+  TCP 22, TCP 443 and UDP 443 are always outside voting.
+
+Defaults of the runtime settings (bpfc-portscanctl set ... changes them live):
+      --threshold N      score that makes a source an offender (default 12)
+      --prefix LEN       track and block sources per /LEN (1-32, default 32)
+      --window SECONDS   scan window (default 60)
+      --duration SECONDS base block time (default 900)
+      --max-duration SECONDS  cap of the growing block time (default 86400)
+      --udp-timeout SECONDS   trust UDP replies this long (default 60)
+
+Port voting:
+      --history N        recent contacts kept per source and reviewed when it
+                         becomes an offender: 8, 16 or 32 (default 16)
+
+  -h, --help             this help
+EOF
+}
+
+IFACES=() OUTDIR= NETNS= PRIO=30 EGRESS=1 HISTORY=
+SERVED= NOVOTE= INSTANT=
+declare -A SETTING
+
+# A port list into "proto first last" lines.
+parse_ports() {
+    local list=$1 opt=$2 item proto range first last
+    [ -n "$list" ] || return 0
+    IFS=, read -r -a items <<< "$list"
+    for item in "${items[@]}"; do
+        [ -n "$item" ] || continue
+        case $item in */*) ;; *) die "$opt: '$item' is not PROTO/PORT (tcp/80, udp/53, tcp/8000-8010)" ;; esac
+        proto=${item%%/*}; range=${item#*/}
+        case ${proto,,} in tcp) proto=6 ;; udp) proto=17 ;; *) die "$opt: '$item': the protocol must be tcp or udp" ;; esac
+        if [[ $range =~ ^([0-9]{1,5})-([0-9]{1,5})$ ]]; then first=$((10#${BASH_REMATCH[1]})); last=$((10#${BASH_REMATCH[2]}))
+        elif [[ $range =~ ^[0-9]{1,5}$ ]]; then first=$((10#$range)); last=$first
+        else die "$opt: '$item': the port must be a number or FIRST-LAST"; fi
+        (( first >= 1 && last <= 65535 && first <= last )) || die "$opt: '$item': ports are 1-65535, FIRST <= LAST"
+        echo "$proto $first $last"
+    done
+}
+
+num() { # num OPTION VALUE MIN MAX
+    [[ $2 =~ ^[0-9]+$ ]] && (( 10#$2 >= $3 && 10#$2 <= $4 )) || die "$1 must be a number from $3 to $4"
+    echo $((10#$2))
+}
+
+ORIG_ARGS=("$@")
+while [ $# -gt 0 ]; do
+    case $1 in
+        --no-egress|-h|--help) ;;
+        -*) [ $# -ge 2 ] || die "$1 needs a value" ;;
+    esac
+    case $1 in
+        -i|--interface) [ $# -ge 2 ] || die "$1 needs a value"; IFS=, read -r -a l <<< "$2"; IFACES+=("${l[@]}"); shift 2 ;;
+        -o|--outdir)    [ $# -ge 2 ] || die "$1 needs a value"; OUTDIR=$2; shift 2 ;;
+        -n|--netns)     [ $# -ge 2 ] || die "$1 needs a value"; NETNS=$2; shift 2 ;;
+        --priority)     PRIO=$(num "$1" "${2:-}" 1 65535); shift 2 ;;
+        --no-egress)    EGRESS=0; shift ;;
+        --programs-dir) DATA=${2%/}/; shift 2 ;;
+        --served)       SERVED+=${SERVED:+,}${2:-}; shift 2 ;;
+        --no-vote)      NOVOTE+=${NOVOTE:+,}${2:-}; shift 2 ;;
+        --instant)      INSTANT+=${INSTANT:+,}${2:-}; shift 2 ;;
+        --history)      case ${2:-} in 8|16|32) HISTORY=$2 ;; *) die "--history must be 8, 16 or 32" ;; esac; shift 2 ;;
+        --threshold)    SETTING[DEFAULT_THRESHOLD]=$(num "$1" "${2:-}" 1 65535); shift 2 ;;
+        --prefix)       SETTING[DEFAULT_PREFIX]=$(num "$1" "${2#/}" 1 32); shift 2 ;;
+        --window)       SETTING[DEFAULT_WINDOW]=$(num "$1" "${2:-}" 1 86400); shift 2 ;;
+        --duration)     SETTING[DEFAULT_BLOCK_SECS]=$(num "$1" "${2:-}" 1 604800); shift 2 ;;
+        --max-duration) SETTING[DEFAULT_MAX_BLOCK_SECS]=$(num "$1" "${2:-}" 1 604800); shift 2 ;;
+        --udp-timeout)  SETTING[DEFAULT_UDP_TIMEOUT]=$(num "$1" "${2:-}" 1 86400); shift 2 ;;
+        -h|--help)      usage; exit 0 ;;
+        *) die "unknown option: $1 (see --help)" ;;
+    esac
+done
+
+[ ${#IFACES[@]} -gt 0 ] || { usage >&2; exit 2; }
+for i in "${IFACES[@]}"; do
+    [[ $i =~ ^[^/:%[:space:]]{1,15}$ ]] || die "invalid interface name: '$i'"
+done
+if [ -n "${SETTING[DEFAULT_BLOCK_SECS]:-}" ] && [ -n "${SETTING[DEFAULT_MAX_BLOCK_SECS]:-}" ]; then
+    (( SETTING[DEFAULT_BLOCK_SECS] <= SETTING[DEFAULT_MAX_BLOCK_SECS] )) || die "--duration must not exceed --max-duration"
+fi
+if [ -n "$NETNS" ]; then
+    [[ $NETNS =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || die "invalid namespace name: '$NETNS'"
+    OUTDIR=${OUTDIR:-/etc/bpfc/netns/$NETNS/interfaces.d}
+fi
+OUTDIR=${OUTDIR:-/etc/bpfc/interfaces.d}
+
+S_LINES=$(parse_ports "$SERVED" --served)
+N_LINES=$(parse_ports "$NOVOTE" --no-vote)
+I_LINES=$(parse_ports "$INSTANT" --instant)
+
+# A port both served and instant would block every client of the service.
+overlap() { # overlap A_LINES B_LINES: some port of A is in B
+    local p1 f1 l1 p2 f2 l2
+    while read -r p1 f1 l1; do
+        [ -n "$p1" ] || continue
+        while read -r p2 f2 l2; do
+            [ -n "$p2" ] || continue
+            [ "$p1" = "$p2" ] && (( f1 <= l2 && f2 <= l1 )) && { echo "$p1 $(( f1 > f2 ? f1 : f2 ))"; return 0; }
+        done <<< "$2"
+    done <<< "$1"
+    return 1
+}
+if o=$(overlap "$S_LINES" "$I_LINES"); then
+    set -- $o; die "port $([ "$1" = 6 ] && echo tcp || echo udp)/$2 is both --served and --instant"
+fi
+
+# The test of one port list entry, around BODY.
+port_test() { # port_test PROTO FIRST LAST BODY INDENT
+    local p=$1 f=$2 l=$3 body=$4 in=$5
+    echo "${in}if CPROTO eq $p;"
+    if [ "$f" = "$l" ]; then
+        echo "${in}  if CPORT eq $f;"
+        echo "${in}    $body"
+    else
+        echo "${in}  if CPORT ge $f;"
+        echo "${in}    if CPORT le $l;"
+        echo "${in}      $body"
+        echo "${in}    end-if;"
+    fi
+    echo "${in}  end-if;"
+    echo "${in}end-if;"
+}
+
+ingress_program() {
+    local ifc=$1 k p f l
+    echo "# portscan-guard for $ifc, written by bpfc-portscan-gen $VERSION."
+    echo "# Regenerate rather than edit: $(basename "$0") $ARGS"
+    echo "#"
+    echo "# The guard's logic is in ${DATA}portscan-guard.bpfc;"
+    echo "# its header describes the scoring, the voting and the maps."
+    echo
+    for k in DEFAULT_THRESHOLD DEFAULT_PREFIX DEFAULT_WINDOW DEFAULT_BLOCK_SECS DEFAULT_MAX_BLOCK_SECS DEFAULT_UDP_TIMEOUT; do
+        [ -z "${SETTING[$k]:-}" ] || echo "const $k ${SETTING[$k]};"
+    done
+    [ -z "$HISTORY" ] || echo "const HISTORY $HISTORY;"
+    if [ -n "$S_LINES$N_LINES$I_LINES" ]; then
+        echo "const PS_LOCAL_POLICY 1;"
+        echo
+        echo "# This interface's ports. POLICY: 1 instant, 2 weight set, 4 no vote."
+        echo "define ps-local-policy;"
+        if [ -n "$S_LINES" ]; then
+            echo "  # Served here (weight 0): never scored, never vote."
+            while read -r p f l; do port_test "$p" "$f" "$l" "set val WEIGHT 0; calc or POLICY 6;" "  "; done <<< "$S_LINES"
+        fi
+        if [ -n "$I_LINES" ]; then
+            echo "  # Instant: one contact blocks the address."
+            while read -r p f l; do port_test "$p" "$f" "$l" "set val WEIGHT 3; calc or POLICY 3;" "  "; done <<< "$I_LINES"
+        fi
+        if [ -n "$N_LINES" ]; then
+            echo "  # Outside port voting."
+            while read -r p f l; do port_test "$p" "$f" "$l" "calc or POLICY 4;" "  "; done <<< "$N_LINES"
+        fi
+        echo "end-define;"
+    fi
+    [ -z "${SETTING[*]}$HISTORY$S_LINES$N_LINES$I_LINES" ] || echo
+    echo "include ${DATA}portscan-guard.bpfc;"
+}
+
+egress_program() {
+    echo "# portscan-guard egress for $1, written by bpfc-portscan-gen $VERSION."
+    echo "# Records outgoing UDP flows so the ingress guard trusts their replies."
+    echo
+    echo "include ${DATA}portscan-guard-egress.bpfc;"
+}
+
+ARGS=
+for a in "${ORIG_ARGS[@]}"; do
+    if [[ $a =~ ^[A-Za-z0-9_./,:=+-]+$ ]]; then ARGS+="$a "; else ARGS+="$(printf '%q' "$a") "; fi
+done
+ARGS=${ARGS% }
+for ifc in "${IFACES[@]}"; do
+    if [ "$OUTDIR" = - ]; then
+        echo "### $ifc/ingress/$PRIO.bpfc"
+        ingress_program "$ifc"
+        if [ $EGRESS = 1 ]; then echo "### $ifc/egress/$PRIO.bpfc"; egress_program "$ifc"; fi
+        continue
+    fi
+    mkdir -p "$OUTDIR/$ifc/ingress"
+    ingress_program "$ifc" > "$OUTDIR/$ifc/ingress/$PRIO.bpfc.tmp"
+    mv "$OUTDIR/$ifc/ingress/$PRIO.bpfc.tmp" "$OUTDIR/$ifc/ingress/$PRIO.bpfc"
+    echo "wrote $OUTDIR/$ifc/ingress/$PRIO.bpfc"
+    if [ $EGRESS = 1 ]; then
+        mkdir -p "$OUTDIR/$ifc/egress"
+        egress_program "$ifc" > "$OUTDIR/$ifc/egress/$PRIO.bpfc.tmp"
+        mv "$OUTDIR/$ifc/egress/$PRIO.bpfc.tmp" "$OUTDIR/$ifc/egress/$PRIO.bpfc"
+        echo "wrote $OUTDIR/$ifc/egress/$PRIO.bpfc"
+    elif [ -f "$OUTDIR/$ifc/egress/$PRIO.bpfc" ] && grep -q 'portscan-guard-egress' "$OUTDIR/$ifc/egress/$PRIO.bpfc"; then
+        rm -f "$OUTDIR/$ifc/egress/$PRIO.bpfc"
+        echo "removed $OUTDIR/$ifc/egress/$PRIO.bpfc"
+    fi
+done
+[ "$OUTDIR" = - ] || echo "Reload bpfcd to apply: systemctl reload bpfcd"

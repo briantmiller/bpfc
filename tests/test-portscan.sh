@@ -12,8 +12,13 @@ require_root portscan
 require_cmds portscan python3 ip tc
 
 BPFC=$PWD/bpfc
-PROG=$PWD/programs/portscan-guard/examples/interfaces.d/eth0/ingress/30.bpfc
-EGRESS=$PWD/programs/portscan-guard/examples/interfaces.d/eth0/egress/30.bpfc
+# The programs as bpfc-portscan-gen writes them, including the source tree's
+# share/ instead of /usr/share/bpfc/portscan-guard.
+EXAMPLES=$PWD/programs/portscan-guard/examples/interfaces.d
+GEN="$PWD/programs/portscan-guard/bpfc-portscan-gen --programs-dir $PWD/programs/portscan-guard/share"
+GENDIR=/tmp/bpfc-portscan-gen0-$$
+PROG=$GENDIR/pr0/ingress/30.bpfc
+EGRESS=$GENDIR/pr0/egress/30.bpfc
 CTL_BIN=$PWD/programs/portscan-guard/bpfc-portscanctl
 SEND=$PWD/tests/keys-send.py
 MAPS=/run/bpfc-portscan-$$
@@ -21,9 +26,13 @@ cleanup() {
 	for n in PA PR; do ip netns del $n 2>/dev/null; done
 	umount $MAPS 2>/dev/null; rmdir $MAPS 2>/dev/null
 }
-trap 'cleanup; rm -f "$TESTS_FAILED_FILE"' EXIT
+trap 'cleanup; rm -rf "${GENDIR:?}"; rm -f "$TESTS_FAILED_FILE"' EXIT
 cleanup
 mkdir -p $MAPS && mount -t bpf bpffs $MAPS || { test_fail "mount bpffs"; exit 1; }
+
+$GEN -i pr0 -o $GENDIR >/dev/null || test_fail "bpfc-portscan-gen"
+echo "== the examples are the generator's default output"
+check "examples/eth0 = bpfc-portscan-gen -i eth0" eval 'diff <(programs/portscan-guard/bpfc-portscan-gen -i eth0 -o - | sed "s|^# Regenerate rather than edit: .*|# Regenerate rather than edit: bpfc-portscan-gen -i eth0|") <(echo "### eth0/ingress/30.bpfc"; cat $EXAMPLES/eth0/ingress/30.bpfc; echo "### eth0/egress/30.bpfc"; cat $EXAMPLES/eth0/egress/30.bpfc)'
 
 echo "== loads (verifier) on each hook"
 for h in ingress egress xdp; do
@@ -42,13 +51,15 @@ send() { ip netns exec PA python3 -I $SEND pa0 $RMAC "$@"; sleep 0.3; }
 CTL() { R "$CTL_BIN" --bpfc $BPFC --map-dir $MAPS "$@"; }
 # the guard at 30; priority 200 counts what it let through, per source address
 attach() {
-	R $BPFC -m $MAPS -i pr0 -d ingress -p 30 -f "${1:-$PROG}" >/dev/null || test_fail "attach guard"
+	local err
+	err=$(R $BPFC -m $MAPS -i pr0 -d ingress -p 30 -f "${1:-$PROG}" 2>&1 >/dev/null) || test_fail "attach guard"
+	! grep -q Warning <<< "$err" || { test_fail "attach guard: compiler warning"; echo "$err" | head -4; }
 	R $BPFC -m $MAPS -i pr0 -d ingress -p 200 "match ip; count PASS ip-src; end-match" >/dev/null || test_fail "attach counter"
 	# Scores count in fixed windows; a one-day window keeps a test's contacts
 	# from straddling a window boundary, which splits a score in two.
 	CTL set window 86400 >/dev/null
 }
-reset() { R $BPFC -i pr0 -c; R $BPFC -i pr0 -d egress -c; rm -f $MAPS/[A-Z]*; }
+reset() { R $BPFC -i pr0 -c; R $BPFC -i pr0 -d egress -c; rm -f "${MAPS:?}"/[A-Z]*; }
 AMAC=$(ip -n PA -o link show pa0 | sed 's/.*link\/ether \([0-9a-f:]*\).*/\1/')
 # out SPEC...: frames leaving pr0 (through its TC egress) towards PA
 out() { R python3 -I $SEND pr0 $AMAC "$@"; sleep 0.3; }
@@ -290,6 +301,112 @@ CTL allow del 10.77.53.0/24 >/dev/null
 syn 10.77.53.53 23
 check "after allow del, telnet blocks it again" has status '^10\.77\.53\.53 +BLOCKED'
 CTL port del tcp/22 >/dev/null; CTL port del udp/1900 >/dev/null; CTL port del tcp/2323 dev pr0 >/dev/null
+
+
+echo "== bare addresses at /32 (unblock, clear)"
+reset; attach
+CTL block 10.77.79.1 >/dev/null
+check "unblock ADDR at /32" eval 'CTL unblock 10.77.79.1 | grep -q "for 10.77.79.1\."'
+check "clear ADDR at /32" eval 'CTL clear 10.77.79.1 | grep -q "^Cleared 10.77.79.1:"'
+
+echo "== port voting: an offender's history votes"
+reset; attach
+CTL set mode block >/dev/null
+votes() { CTL votes export | awk -v p="$1" '$1 == p { print $2 }' | xargs printf '%d'; }
+vstat() { CTL stats | awk -v t="$1" 'index($0, t) { print $NF }'; }
+specs=(proto=tcp,tcpflags=2,src=10.77.80.1,dst=10.66.0.2,dport=22 proto=tcp,tcpflags=2,src=10.77.80.1,dst=10.66.0.2,dport=443
+       proto=udp,src=10.77.80.1,dst=10.66.0.2,dport=443)
+for p in $(seq 48001 48010); do specs+=(proto=tcp,tcpflags=2,src=10.77.80.1,dst=10.66.0.2,dport=$p); done
+send "${specs[@]}"
+check "the scanner crossed the threshold (2+1+1+8 = 12 at tcp/48008)" has status '^10\.77\.80\.1 +BLOCKED +12 '
+n=0; for p in $(seq 48001 48010); do n=$(( n + $(votes tcp/$p) )); done
+check "its 8 history ports and the 2 it tried while blocked got one vote each ($n)" [ $n -eq 10 ]
+check "tcp/22, tcp/443 and udp/443 got no votes" [ "$(( $(votes tcp/22) + $(votes tcp/443) + $(votes udp/443) ))" -eq 0 ]
+check "stats: 10 votes, 1 review" eval '[ "$(vstat "port votes cast")" -eq 10 ] && [ "$(vstat "history reviews")" -eq 1 ]'
+check "history lists its contacts" eval 'CTL history 10.77.80.1 | grep -qE "^10\.77\.80\.1 +10\.77\.80\.1 +tcp/48001 "'
+send proto=tcp,tcpflags=2,src=10.77.80.1,dst=10.66.0.2,dport=48009 proto=tcp,tcpflags=2,src=10.77.80.1,dst=10.66.0.2,dport=48010
+check "one vote per address, port and day" eval '[ "$(votes tcp/48009)" -eq 1 ] && [ "$(votes tcp/48010)" -eq 1 ]'
+specs=(); for p in $(seq 48001 48012); do specs+=(proto=tcp,tcpflags=2,src=10.77.81.1,dst=10.66.0.2,dport=$p); done
+send "${specs[@]}"
+check "a second offender: 2 votes for the same ports" eval '[ "$(votes tcp/48001)" -eq 2 ] && [ "$(votes tcp/48010)" -eq 2 ]'
+check "votes ranks them" eval 'CTL votes | grep -qE "^tcp/4800[0-9] +2 +\+0"'
+check "clear removes the history" eval 'CTL clear 10.77.80.1 | grep -q "and [0-9]* history entries" && CTL history 10.77.80.1 | grep -qx "(none)"'
+
+echo "== port voting: the bonus"
+printf '# seeded\ntcp/48500 32\nudp/48501 8\n' | CTL votes import - >/dev/null
+check "votes import" eval '[ "$(votes tcp/48500)" -eq 32 ] && [ "$(votes udp/48501)" -eq 8 ]'
+check "32 votes: +3, 8 votes: +1" eval 'CTL votes | grep -qE "^tcp/48500 +32 +\+3" && CTL votes | grep -qE "^udp/48501 +8 +\+1"'
+syn 10.77.82.1 48500
+check "a contact to a highly voted port weighs 1 + 3" has status '^10\.77\.82\.1 +TRACKING +4 '
+send proto=udp,src=10.77.82.2,dst=10.66.0.2,dport=48501
+check "8 votes: 1 + 1" has status '^10\.77\.82\.2 +TRACKING +2 '
+syn 10.77.82.3 48502
+check "no votes: 1" has status '^10\.77\.82\.3 +TRACKING +1 '
+CTL set vote-cap 1 >/dev/null; syn 10.77.83.1 48500
+check "vote-cap 1: 1 + 1" has status '^10\.77\.83\.1 +TRACKING +2 '
+CTL set vote-cap 0 >/dev/null; syn 10.77.83.2 48500
+check "vote-cap 0: no bonus" has status '^10\.77\.83\.2 +TRACKING +1 '
+CTL set vote-cap 3 >/dev/null; CTL set vote-start 64 >/dev/null; syn 10.77.83.3 48500
+check "vote-start 64: 32 votes give nothing" has status '^10\.77\.83\.3 +TRACKING +1 '
+CTL set vote-start 8 >/dev/null
+check "config shows the vote settings" eval 'CTL config | grep -q "votes for +1 (vote-start) = 8" && CTL config | grep -q "largest bonus (vote-cap) = 3"'
+check "set vote-days 15 refused" fails set vote-days 15
+check "set vote-cap 9 refused" fails set vote-cap 9
+check "stats: bonus points (3 + 1 + 1)" [ "$(vstat "bonus points added")" -eq 5 ]
+
+echo "== port voting: exclusions"
+CTL vote exclude add tcp/48500 >/dev/null
+syn 10.77.84.1 48500
+check "vote exclude add: no bonus" has status '^10\.77\.84\.1 +TRACKING +1 '
+check "  votes marks it excluded" eval 'CTL votes | grep -qE "^tcp/48500 +32 +- +excluded"'
+check "  vote exclude list" eval 'CTL vote exclude list | grep -q "tcp/48500 on all"'
+check "  port list shows it" eval 'CTL port list | grep -qE "^all +tcp/48500 +- +no +excluded"'
+CTL port add tcp/48500 2 >/dev/null
+check "  port add keeps the exclusion" eval 'CTL port list | grep -qE "^all +tcp/48500 +2 +no +excluded"'
+CTL port del tcp/48500 >/dev/null
+check "  port del keeps the exclusion" eval 'CTL port list | grep -qE "^all +tcp/48500 +- +no +excluded"'
+CTL vote exclude del tcp/48500 >/dev/null
+syn 10.77.84.2 48500
+check "vote exclude del: the bonus is back" has status '^10\.77\.84\.2 +TRACKING +4 '
+check "vote exclude del of a port not excluded fails" fails vote exclude del tcp/48500
+CTL port add tcp/48500 0 >/dev/null
+check "weight 0 counts as excluded" eval 'CTL votes | grep -qE "^tcp/48500 +32 +- +excluded"'
+CTL port del tcp/48500 >/dev/null
+
+echo "== port voting: generated port lists"
+GD=/tmp/bpfc-portscan-gen-$$
+$GEN -i pr0 -o $GD --served tcp/48600,udp/48610-48612 --no-vote tcp/48601 --instant tcp/48602 --history 8 --threshold 30 >/dev/null
+check "generator wrote both programs" eval '[ -f $GD/pr0/ingress/30.bpfc ] && [ -f $GD/pr0/egress/30.bpfc ]'
+reset; attach $GD/pr0/ingress/30.bpfc
+CTL set mode block >/dev/null
+send proto=tcp,tcpflags=2,src=10.77.85.1,dst=10.66.0.2,dport=48600 proto=udp,src=10.77.85.1,dst=10.66.0.2,dport=48611 \
+     proto=tcp,tcpflags=2,src=10.77.85.1,dst=10.66.0.2,dport=48601 proto=tcp,tcpflags=2,src=10.77.85.1,dst=10.66.0.2,dport=48602
+check "served ports are not scored, --no-vote is, --instant blocks (score 1 + 3)" has status '^10\.77\.85\.1 +BLOCKED +4 '
+check "--threshold 30 is the default (written at the first packet)" eval 'CTL config | grep -q "threshold (distinct services/window) = 30"'
+check "only the instant port voted" eval '[ "$(votes tcp/48602)" -eq 1 ] && [ "$(( $(votes tcp/48600) + $(votes udp/48611) + $(votes tcp/48601) ))" -eq 0 ]'
+send proto=tcp,tcpflags=2,src=10.77.85.1,dst=10.66.0.2,dport=48600 proto=tcp,tcpflags=2,src=10.77.85.1,dst=10.66.0.2,dport=48603
+check "while blocked: a served port does not vote, another does" eval '[ "$(votes tcp/48600)" -eq 0 ] && [ "$(votes tcp/48603)" -eq 1 ]'
+check "generator: served and instant together refused" eval '! $GEN -i pr0 -o - --served tcp/48700 --instant tcp/48690-48710 2>/dev/null'
+check "generator: --history 12 refused" eval '! $GEN -i pr0 -o - --history 12 2>/dev/null'
+check "generator: icmp refused" eval '! $GEN -i pr0 -o - --served icmp/1 2>/dev/null'
+rm -rf "${GD:?}"
+
+echo "== port voting: monitor mode and prefixes"
+reset; attach
+CTL set prefix 24 >/dev/null
+specs=(); for i in $(seq 1 12); do specs+=(proto=tcp,tcpflags=2,src=10.77.90.$i,dst=10.66.0.2,dport=$((49000 + i))); done
+send "${specs[@]}"
+check "monitor: a spread scan over a /24 becomes SUSPECT" has status '^10\.77\.90\.0/24 +SUSPECT +12 '
+n=0; for i in $(seq 1 12); do n=$(( n + $(votes tcp/$((49000 + i))) )); done
+check "  each address of the /24 voted for its port ($n)" [ $n -eq 12 ]
+check "  history keeps the addresses" eval 'CTL history 10.77.90.0/24 | grep -qE "^10\.77\.90\.0/24 +10\.77\.90\.7 +tcp/49007 "'
+syn 10.77.90.200 49100
+check "  a later contact of the offender votes (monitor mode)" [ "$(votes tcp/49100)" -eq 1 ]
+check "  nothing was dropped" [ "$(passed 10.77.90.200)" -eq 1 ]
+
+echo "== port voting: export and reset"
+check "votes export" eval 'CTL votes export | grep -qx "tcp/49100 1"'
+check "votes reset" eval 'CTL votes reset | grep -q "Deleted" && [ -z "$(CTL votes export)" ]'
 
 
 R $BPFC -i pr0 -c

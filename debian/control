@@ -62,7 +62,8 @@ Description: programs built on bpfc: dataplane, ECMP, link monitoring
   * linkcap: per-neighbor loss, delay and capacity from packet accounting
     (bpfc-linkcap-gen, bpfc-linkcap-status)
   * dedup: IPv4 duplicate-packet removal (bpfc-dedup)
-  * portscan-guard: port-scan detection and blocking (bpfc-portscanctl)
+  * portscan-guard: port-scan detection and blocking with port voting
+    (bpfc-portscan-gen, bpfc-portscanctl)
 
 Package: bpfc-flowmon
 Architecture: linux-any

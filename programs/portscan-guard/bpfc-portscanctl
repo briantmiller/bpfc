@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # bpfc-portscanctl -- shell-only status and runtime control for portscan-guard bpfc.
 #
-# Install the portscan-guard bpfc file from examples/interfaces.d/eth0/ingress/30.bpfc to the appropriate interface
-#   subfolder in /etc/bpfc/interfaces.d/<interface>/ingress|egress
+# Write the guard's programs for an interface with bpfc-portscan-gen (into
+#   /etc/bpfc/interfaces.d/<interface>/ingress|egress), then reload bpfcd.
 #
 # Requires: Bash 4+, awk, sed, sort, and a Linux /proc filesystem.  It calls
 # bpfc -r/-w against the pinned maps and does not require Python.
@@ -56,6 +56,19 @@ Commands:
                                  blocks that address (/32). Without dev: all interfaces.
   port del PROTO/PORT [dev IFACE]
                                  Remove a table entry (back to the built-in weight).
+  vote exclude list              Show the ports excluded from voting at runtime.
+  vote exclude add PROTO/PORT [dev IFACE]
+                                 Keep a port out of voting: it gets no votes and no bonus.
+  vote exclude del PROTO/PORT [dev IFACE]
+                                 Remove a runtime exclusion.
+  votes [-n N] [--all]           Ports ranked by offenders that contacted them (top 20).
+  votes export                   Print the ranking as "PROTO/PORT VOTES" lines.
+  votes import FILE|-            Add such lines to today's votes (seed or share a ranking).
+  votes reset                    Delete all vote tallies.
+  history SOURCE                 Show a source's recent contacts (reviewed when it offends).
+  set vote-days N                Count votes over the last N days (1..14; default 7).
+  set vote-start N               Votes a port needs for +1 (default 8; 2N for +2, 4N for +3).
+  set vote-cap N                 Largest voting bonus (0..8; default 3; 0 = no bonus).
   allow list                     Show the allowlist.
   allow add SOURCE               Never score or block sources in this prefix.
   allow del SOURCE               Remove an allowlist entry (exactly as added).
@@ -75,6 +88,13 @@ ports (TCP): 7 9 13 17 19 23 79 512-514 1337 2323 4444 5555 31337 37215 52869.
 Instant bans hit the /32 only, so a forged packet cannot block a whole prefix;
 allowlist DNS resolvers, routing peers and management networks so it cannot
 block them either.
+
+Port voting: when a source becomes an offender (crosses the threshold,
+contacts an instant port, or is blocked), each port in its recent history and
+each port it contacts later gets one vote per offending address per day. A
+new contact to a port with many votes weighs more. TCP 22, TCP 443, UDP 443,
+weight-0 ports and the generator's --served/--no-vote ports never vote;
+`vote exclude add` adds more at runtime.
 
 UDP replies are trusted only with the egress program installed on the same
 interface (examples/interfaces.d/eth0/egress/30.bpfc).
@@ -208,15 +228,18 @@ port_cmd() {
     list)
       (( $# == 0 )) || die 'port list takes no arguments'
       load_map PS_PORT PORTS
-      printf '%-12s %-12s %-8s %s\n' 'INTERFACE' 'PORT' 'WEIGHT' 'INSTANT'
-      printf '%s\n' '----------------------------------------'
+      printf '%-12s %-12s %-8s %-8s %s\n' 'INTERFACE' 'PORT' 'WEIGHT' 'INSTANT' 'VOTING'
+      printf '%s\n' '--------------------------------------------------'
       if (( ${#PORTS[@]} == 0 )); then printf '(empty: built-in weights apply)\n'; return; fi
       for key in "${!PORTS[@]}"; do
         value=${PORTS[$key]}
-        printf '%s\t%s/%d\t%d\t%s\n' "$(ifname_of $(( key >> 32 )))" "$(proto_name $(( (key >> 16) & 0xff )) | tr 'A-Z' 'a-z')" \
-          $(( key & 0xffff )) $(( value & 0xffff )) "$( (( value & 0x10000 )) && echo yes || echo no)"
-      done | sort -t $'\t' -k1,1 -k2,2V | while IFS=$'\t' read -r dev port weight inst; do
-        printf '%-12s %-12s %-8s %s\n' "$dev" "$port" "$weight" "$inst"
+        (( value )) || continue
+        if (( value & 0x20000 )); then weight=$(( value & 0xffff )); else weight=-; fi
+        printf '%s\t%s/%d\t%s\t%s\t%s\n' "$(ifname_of $(( key >> 32 )))" "$(proto_name $(( (key >> 16) & 0xff )) | tr 'A-Z' 'a-z')" \
+          $(( key & 0xffff )) "$weight" "$( (( value & 0x10000 )) && echo yes || echo no)" \
+          "$( (( value & 0x40000 )) && echo excluded || echo -)"
+      done | sort -t $'\t' -k1,1 -k2,2V | while IFS=$'\t' read -r dev port weight inst vote; do
+        printf '%-12s %-12s %-8s %-8s %s\n' "$dev" "$port" "$weight" "$inst" "$vote"
       done ;;
     add)
       (( $# == 2 || $# == 4 )) || die 'usage: port add PROTO/PORT WEIGHT|instant [dev IFACE]'
@@ -229,6 +252,8 @@ port_cmd() {
       fi
       shift 2; parse_dev "$@"
       key=$(( (PP_IFINDEX << 32) | (PP_PROTO << 16) | PP_PORT ))
+      load_map PS_PORT PORTS
+      value=$(( value | (${PORTS[$key]:-0} & 0x40000) ))
       write_map PS_PORT "$key" "$value"
       if (( value & 0x10000 )); then
         printf 'Set %s/%d on %s: instant (one contact blocks the address).\n' "$PP_NAME" "$PP_PORT" "${PP_DEV:-all interfaces}"
@@ -240,10 +265,184 @@ port_cmd() {
       parse_proto_port "$1" || die "expected tcp/PORT or udp/PORT: $1"
       shift; parse_dev "$@"
       key=$(( (PP_IFINDEX << 32) | (PP_PROTO << 16) | PP_PORT ))
-      bpfc_capture -x PS_PORT "$key" >/dev/null 2>&1 || die "no table entry for $PP_NAME/$PP_PORT on ${PP_DEV:-all interfaces}"
+      load_map PS_PORT PORTS
+      value=${PORTS[$key]:-0}
+      (( value & 0x20000 )) || die "no weight entry for $PP_NAME/$PP_PORT on ${PP_DEV:-all interfaces}"
+      if (( value & 0x40000 )); then
+        write_map PS_PORT "$key" $(( 0x40000 ))      # keep its voting exclusion
+      else
+        bpfc_capture -x PS_PORT "$key" >/dev/null 2>&1 || die "could not remove $PP_NAME/$PP_PORT"
+      fi
       printf 'Removed %s/%d on %s: the built-in weight applies again.\n' "$PP_NAME" "$PP_PORT" "${PP_DEV:-all interfaces}" ;;
     *) die 'usage: port list | port add PROTO/PORT WEIGHT|instant [dev IFACE] | port del PROTO/PORT [dev IFACE]' ;;
   esac
+}
+
+# Vote settings from PS_VCFG (loaded by the caller into VCFG).
+vote_days()  { local v=${VCFG[0]:-0}; (( v )) || v=7; (( v <= 14 )) || v=14; printf '%d' "$v"; }
+vote_start() { local v=${VCFG[1]:-0}; (( v )) || v=8; printf '%d' "$v"; }
+vote_cap()   { local v=${VCFG[2]:-0}; if (( v == 0 )); then v=3; else v=$(( v - 1 )); fi; (( v <= 8 )) || v=8; printf '%d' "$v"; }
+
+# bonus VOTES START CAP: the extra weight a port with VOTES votes gives.
+bonus() {
+  local v=$1 t=$2 cap=$3 b=0
+  while (( b < cap && v >= t )); do b=$(( b + 1 )); t=$(( t << 1 )); done
+  printf '%d' "$b"
+}
+
+pp_name() { if (( ($1 >> 16) & 1 )); then printf 'tcp/%d' $(( $1 & 0xffff )); else printf 'udp/%d' $(( $1 & 0xffff )); fi; }
+
+# load_votes: SUM[pp] = votes over the vote days; sets DAY, DAYS, START, CAP.
+load_votes() {
+  local key d age
+  local -A V
+  load_map PS_VCFG VCFG
+  load_map PS_VOTE V
+  DAY=$(( $(mono_seconds) / 86400 )); DAYS=$(vote_days); START=$(vote_start); CAP=$(vote_cap)
+  SUM=()
+  for key in "${!V[@]}"; do
+    (( V[$key] )) || continue
+    d=$(( (key >> 17) & 0xffff ))
+    age=$(( (DAY - d) & 0xffff ))
+    (( age < DAYS )) || continue
+    SUM[$(( key & 0x1ffff ))]=$(( ${SUM[$(( key & 0x1ffff ))]:-0} + V[$key] ))
+  done
+}
+
+# excluded PP: excluded from voting at runtime or built in (not the generated lists).
+excluded() {
+  local pp=$1 key
+  (( (pp & 0xffff) == 443 )) && return 0
+  (( pp == (0x10000 | 22) )) && return 0
+  for key in "${!PORTS[@]}"; do
+    (( (PORTS[$key] & 0x40000) || ((PORTS[$key] & 0x20000) && (PORTS[$key] & 0xffff) == 0) )) || continue
+    (( ( ( ((key >> 16) & 0xff) == 6 ? 0x10000 : 0 ) | (key & 0xffff) ) == pp )) && return 0
+  done
+  return 1
+}
+
+votes_cmd() {
+  local sub=${1:-list} n=20 all=0 pp line proto port count file key
+  local -A VCFG SUM PORTS
+  [[ $sub == -* || $sub == list ]] && sub=list || shift
+  case $sub in
+    list)
+      [[ ${1:-} == list ]] && shift
+      while (( $# )); do
+        case $1 in
+          -n) [[ ${2:-} =~ ^[0-9]+$ ]] || die 'votes -n needs a number'; n=$2; shift 2 ;;
+          --all) all=1; shift ;;
+          *) die 'usage: votes [-n N] [--all]' ;;
+        esac
+      done
+      load_votes; load_map PS_PORT PORTS
+      printf 'Ports ranked by offending addresses over the last %d day(s): +1 from %d votes, +2 from %d, up to +%d\n' \
+        "$DAYS" "$START" $(( START * 2 )) "$CAP"
+      printf '%-12s %8s %6s %s\n' 'PORT' 'VOTES' 'BONUS' 'NOTE'
+      printf '%s\n' '---------------------------------------'
+      (( ${#SUM[@]} )) || { printf '(no votes yet)\n'; return; }
+      for pp in "${!SUM[@]}"; do printf '%d\t%d\n' "${SUM[$pp]}" "$pp"; done | sort -t $'\t' -k1,1nr -k2,2n |
+        { i=0; while IFS=$'\t' read -r count pp; do
+            (( all || i < n )) || break; i=$(( i + 1 ))
+            if excluded "$pp"; then printf '%-12s %8d %6s %s\n' "$(pp_name "$pp")" "$count" '-' 'excluded'
+            else printf '%-12s %8d %6s\n' "$(pp_name "$pp")" "$count" "+$(bonus "$count" "$START" "$CAP")"; fi
+          done; } ;;
+    export)
+      (( $# == 0 )) || die 'votes export takes no arguments'
+      load_votes
+      for pp in "${!SUM[@]}"; do printf '%d\t%s\n' "${SUM[$pp]}" "$(pp_name "$pp")"; done | sort -t $'\t' -k1,1nr -k2,2V |
+        while IFS=$'\t' read -r count line; do printf '%s %d\n' "$line" "$count"; done ;;
+    import)
+      (( $# == 1 )) || die 'usage: votes import FILE|-'
+      file=$1; [[ $file == - ]] && file=/dev/stdin
+      [[ $file == /dev/stdin || -r $file ]] || die "cannot read $1"
+      local -A V; local added=0 lineno=0
+      load_map PS_VOTE V
+      DAY=$(( $(mono_seconds) / 86400 ))
+      while read -r line count _; do
+        lineno=$(( lineno + 1 ))
+        [[ -z $line || $line == \#* ]] && continue
+        parse_proto_port "$line" || die "line $lineno: expected PROTO/PORT VOTES: $line"
+        [[ ${count:-} =~ ^[0-9]+$ ]] || die "line $lineno: expected a vote count after $line"
+        pp=$(( (PP_PROTO == 6 ? 0x10000 : 0) | PP_PORT ))
+        key=$(( ((DAY & 0xffff) << 17) | pp ))
+        V[$key]=$(( ${V[$key]:-0} + 10#$count ))
+        write_map PS_VOTE "$key" "${V[$key]}"
+        added=$(( added + 1 ))
+      done < "$file"
+      printf 'Imported votes for %d port(s) into today.\n' "$added" ;;
+    reset)
+      (( $# == 0 )) || die 'votes reset takes no arguments'
+      local -A V; local removed=0
+      load_map PS_VOTE V
+      for key in "${!V[@]}"; do bpfc_capture -x PS_VOTE "$key" >/dev/null 2>&1 && removed=$(( removed + 1 )); done
+      printf 'Deleted %d vote tally entries. Addresses that voted today vote again tomorrow.\n' "$removed" ;;
+    *) die 'usage: votes [-n N] [--all] | votes export | votes import FILE|- | votes reset' ;;
+  esac
+}
+
+vote_cmd() {
+  [[ ${1:-} == exclude ]] || die 'usage: vote exclude list | vote exclude add|del PROTO/PORT [dev IFACE]'
+  shift
+  local sub=${1:-} key value
+  local -A PORTS
+  shift || true
+  case $sub in
+    list)
+      (( $# == 0 )) || die 'vote exclude list takes no arguments'
+      printf 'Always outside voting: tcp/22, tcp/443, udp/443, weight-0 ports, the generator'"'"'s --served and --no-vote ports.\n'
+      printf 'Excluded at runtime:\n'
+      load_map PS_PORT PORTS
+      for key in "${!PORTS[@]}"; do
+        (( PORTS[$key] & 0x40000 )) || continue
+        printf '  %s on %s\n' "$(pp_name $(( ( ((key >> 16) & 0xff) == 6 ? 0x10000 : 0 ) | (key & 0xffff) )))" "$(ifname_of $(( key >> 32 )))"
+      done | sort -V | { out=$(cat); [[ -n $out ]] && printf '%s\n' "$out" || printf '  (none)\n'; } ;;
+    add|del)
+      (( $# == 1 || $# == 3 )) || die "usage: vote exclude $sub PROTO/PORT [dev IFACE]"
+      parse_proto_port "$1" || die "expected tcp/PORT or udp/PORT: $1"
+      shift; parse_dev "$@"
+      key=$(( (PP_IFINDEX << 32) | (PP_PROTO << 16) | PP_PORT ))
+      load_map PS_PORT PORTS
+      value=${PORTS[$key]:-0}
+      if [[ $sub == add ]]; then
+        write_map PS_PORT "$key" $(( value | 0x40000 ))
+        printf 'Excluded %s/%d on %s from voting: no votes, no bonus.\n' "$PP_NAME" "$PP_PORT" "${PP_DEV:-all interfaces}"
+      else
+        (( value & 0x40000 )) || die "$PP_NAME/$PP_PORT on ${PP_DEV:-all interfaces} is not excluded at runtime"
+        value=$(( value & ~0x40000 ))
+        if (( value )); then write_map PS_PORT "$key" "$value"
+        else bpfc_capture -x PS_PORT "$key" >/dev/null 2>&1 || die "could not remove the exclusion"; fi
+        printf 'Removed the voting exclusion of %s/%d on %s.\n' "$PP_NAME" "$PP_PORT" "${PP_DEV:-all interfaces}"
+      fi ;;
+    *) die 'usage: vote exclude list | vote exclude add|del PROTO/PORT [dev IFACE]' ;;
+  esac
+}
+
+# history SOURCE: the source's recent contacts, newest first.
+show_history() {
+  local keys_text k key e min nowmin age rows
+  local -A H WANT
+  keys_text=$(source_keys "$1") || exit 2
+  while read -r k; do WANT[$k]=1; done <<< "$keys_text"
+  load_map PS_HIST H
+  nowmin=$(( $(mono_seconds) / 60 ))
+  printf 'Recent contacts (reviewed for votes when the source becomes an offender)\n'
+  printf '%-18s %-16s %-10s %8s\n' 'SOURCE' 'ADDRESS' 'PORT' 'AGE'
+  printf '%s\n' '-------------------------------------------------------'
+  rows=$(
+    for key in "${!H[@]}"; do
+      e=${H[$key]}; (( e )) || continue
+      k=$(( key >> 5 ))
+      [[ -v WANT[$k] ]] || continue
+      age=$(( (nowmin - e) & 0x7fff ))
+      printf '%06d\t%s\t%s\t%s\t%s\n' "$age" "$(fmt_src "$k")" "$(fmt_ip $(( e >> 32 )))" "$(pp_name $(( (e >> 15) & 0x1ffff )))" \
+        "$(if (( age < 60 )); then printf '%dm' "$age"; else printf '%dh%02dm' $(( age / 60 )) $(( age % 60 )); fi)"
+    done | sort -t $'\t' -k1,1n
+  )
+  [[ -n $rows ]] || { printf '(none)\n'; return; }
+  while IFS=$'\t' read -r _age src addr port agetext; do
+    printf '%-18s %-16s %-10s %8s\n' "$src" "$addr" "$port" "$agetext"
+  done <<< "$rows"
 }
 
 # allow_lines: the allowlist as "a.b.c.d/len" lines.
@@ -387,6 +586,12 @@ show_config() {
   esac
   printf '  5: source prefix length (1..32) = /%s\n' "$(cfg_prefix)"
   printf '  6: UDP reply trust timeout (seconds) = %s\n' "$(cfg_value 6 60)"
+  local -A VCFG
+  load_map PS_VCFG VCFG
+  printf 'Port voting (PS_VCFG)\n'
+  printf '  0: vote days = %s\n' "$(vote_days)"
+  printf '  1: votes for +1 (vote-start) = %s\n' "$(vote_start)"
+  printf '  2: largest bonus (vote-cap) = %s\n' "$(vote_cap)"
 }
 
 show_stats() {
@@ -401,6 +606,11 @@ show_stats() {
   printf '  trusted UDP replies passed: %s\n' "${STATS[5]:-0}"
   printf '  instant-port contacts: %s\n' "${STATS[6]:-0}"
   printf '  allowlisted packets passed: %s\n' "${STATS[7]:-0}"
+  local -A VSTATS
+  load_map PS_VSTATS VSTATS
+  printf '  port votes cast: %s\n' "${VSTATS[0]:-0}"
+  printf '  offender history reviews: %s\n' "${VSTATS[1]:-0}"
+  printf '  voting bonus points added: %s\n' "${VSTATS[2]:-0}"
 }
 
 # PS_UDPOUT key: (remote address << 32) | (remote port << 16) | local port.
@@ -557,7 +767,7 @@ source_keys() {
   (( SRC_GIVEN )) && return
   load_map PS_CFG CFG
   prefix=$(cfg_prefix)
-  (( prefix != 32 )) || return
+  (( prefix != 32 )) || return 0
   src_key $(( SRC_NET >> (32 - prefix) << (32 - prefix) & 0xffffffff )) "$prefix"; printf '\n'
 }
 
@@ -587,6 +797,18 @@ clear_source() {
     write_map PS_BACKOFF "$k" 0
     write_map PS_LAST "$k" 0
     write_map PS_LASTIP "$k" 0
+    write_map PS_HIDX "$k" 0
+  done
+
+  local -A HIST
+  local hist_count=0
+  load_map PS_HIST HIST
+  for key in "${!HIST[@]}"; do
+    k=$(( key >> 5 ))
+    if [[ -v WANT[$k] ]] && (( HIST[$key] )); then
+      write_map PS_HIST "$key" 0
+      ((hist_count += 1))
+    fi
   done
 
   load_map PS_FLOW FLOW
@@ -598,8 +820,8 @@ clear_source() {
     fi
   done
 
-  printf 'Cleared %s: enforcement, backoff level, %d score bucket(s), last-contact record, and %d flow tuple(s).\n' \
-    "${names[*]}" "$score_count" "$flow_count"
+  printf 'Cleared %s: enforcement, backoff level, %d score bucket(s), last-contact record, %d flow tuple(s) and %d history entries.\n' \
+    "${names[*]}" "$score_count" "$flow_count" "$hist_count"
   printf 'Note: if the source is still sending traffic, packet processing can recreate state immediately.\n'
 }
 
@@ -655,6 +877,21 @@ set_config() {
       printf 'Note: state recorded under the previous length stays until it ages out; its blocks are no longer\n'
       printf 'enforced unless they are /32 entries. `status` lists them as INACTIVE.\n'
       return ;;
+    vote-days)
+      is_positive_integer "$value_text" && (( 10#$value_text <= 14 )) || die 'vote-days must be 1..14'
+      write_map PS_VCFG 0 $((10#$value_text))
+      printf 'Votes now count over the last %d day(s).\n' $((10#$value_text))
+      return ;;
+    vote-start)
+      is_positive_integer "$value_text" && (( 10#$value_text <= 1000000 )) || die 'vote-start must be 1..1000000'
+      write_map PS_VCFG 1 $((10#$value_text))
+      printf 'A port now needs %d votes for +1.\n' $((10#$value_text))
+      return ;;
+    vote-cap)
+      [[ $value_text =~ ^[0-9]$ ]] && (( value_text <= 8 )) || die 'vote-cap must be 0..8'
+      write_map PS_VCFG 2 $(( value_text + 1 ))
+      if (( value_text )); then printf 'Largest voting bonus is now +%d.\n' "$value_text"; else printf 'Voting bonus off (votes are still counted).\n'; fi
+      return ;;
     udp-timeout)
       is_positive_integer "$value_text" || die 'udp-timeout must be a positive integer'
       (( 10#$value_text <= 86400 )) || die 'udp-timeout must be <= 86400 seconds'
@@ -694,6 +931,11 @@ case $command in
     fi
     show_flows "$age" ;;
   port) port_cmd "$@" ;;
+  vote) vote_cmd "$@" ;;
+  votes) votes_cmd "$@" ;;
+  history)
+    (( $# == 1 )) || die 'usage: history SOURCE'
+    show_history "$1" ;;
   allow) allow_cmd "$@" ;;
   udp)
     case "$*" in
@@ -708,7 +950,7 @@ case $command in
     (( $# == 0 )) || die 'config takes no arguments'
     show_config ;;
   set)
-    (( $# == 2 )) || die 'usage: set threshold|duration|max-duration|window|log|mode|prefix|udp-timeout VALUE'
+    (( $# == 2 )) || die 'usage: set threshold|duration|max-duration|window|log|mode|prefix|udp-timeout|vote-days|vote-start|vote-cap VALUE'
     set_config "$1" "$2" ;;
   block)
     (( $# == 1 || $# == 2 )) || die 'usage: block SOURCE [SECONDS]'

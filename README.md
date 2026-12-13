@@ -554,9 +554,7 @@ A source is one address by default. `set prefix 24` makes it every address of th
 The guard runs at index 30, after flowmon (10 and 20), so flowmon still counts the scans the guard drops.
 
 ```bash
-D=/usr/share/doc/bpfc-programs/portscan-guard/examples/interfaces.d/eth0
-cp $D/ingress/30.bpfc /etc/bpfc/interfaces.d/eth0/ingress/30.bpfc
-cp $D/egress/30.bpfc  /etc/bpfc/interfaces.d/eth0/egress/30.bpfc   # trusts UDP replies (DNS, NTP)
+bpfc-portscan-gen -i eth0 --served tcp/80,tcp/443,udp/53 --prefix 24   # writes ingress and egress 30.bpfc
 systemctl reload bpfcd
 bpfc-portscanctl status                     # sources, scores, recent services, block times
 bpfc-portscanctl set threshold 20
@@ -568,7 +566,14 @@ bpfc-portscanctl allow add 192.0.2.53/32    # never score or block: resolvers, p
 bpfc-portscanctl port add tcp/22 0          # a port this host serves: never scored
 bpfc-portscanctl port add tcp/6379 instant dev eth0   # one contact blocks the address (eth0 only)
 bpfc-portscanctl port list
+bpfc-portscanctl votes                      # ports ranked by the offenders that contacted them
+bpfc-portscanctl history 198.51.100.7       # a source's recent contacts
+bpfc-portscanctl vote exclude add tcp/8443  # keep a port out of voting at runtime
 ```
+
+`bpfc-portscan-gen` writes small files that hold the interface's settings and port lists and include the guard from `/usr/share/bpfc/portscan-guard`, so a package upgrade updates the guard without regenerating. `--served` lists the services the host offers (never scored, never voted for), `--no-vote` keeps ports out of voting, `--instant` adds instant ports, and `--threshold`, `--prefix`, `--window`, `--duration` and `--udp-timeout` set the defaults of the runtime settings. The egress program records outgoing UDP flows (see below); `--no-egress` leaves it out. A 30.bpfc copied from the examples before the generator existed keeps working, but without port voting: regenerate it.
+
+**Port voting.** The guard ranks ports by how many offenders want them. An offender is a source that crossed the threshold, contacted an instant port, or is blocked (by the guard, by hand or by fail2ban). Each source keeps its last 16 contacts (`--history` 8, 16 or 32); when it becomes an offender, every port in that history gets a vote, and so does every port it contacts afterwards: one vote per offending address, port and day, however often it knocks. Votes count over the last 7 days (`set vote-days`). A new contact to a port with 8 votes weighs 1 more, with 16 votes 2 more, with 32 votes 3 more (`set vote-start`, `set vote-cap`; 0 turns the bonus off). The cap keeps a highly voted port a signal rather than a verdict, since forged sources can vote too. TCP 22, TCP 443, UDP 443 and the ports the host serves never vote. `votes export` and `votes import` move a ranking between guards or seed it.
 
 UDP has no handshake, so a DNS resolver answering from port 53 to a new client port for every query looks like a scan. The egress program records each outgoing UDP flow; a UDP packet that answers one (same remote address, remote port and local port, within `set udp-timeout`, default 60 s) is not scored and passes even while its source is blocked. Only outgoing packets keep a flow open.
 

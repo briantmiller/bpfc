@@ -83,8 +83,9 @@ turns it into loss, delivered rate, queueing delay and a capacity
 estimate per neighbor, for a shaper to poll. dedup-iface.bpfc and 
 dedup-global.bpfc (in /etc/bpfc/include) drop duplicate IPv4 packets per 
 interface or across interfaces, and bpfc-dedup shows their counters and 
-recent duplicates. bpfc-portscanctl shows and controls portscan-guard,
-which detects and blocks port scans.
+recent duplicates. bpfc-portscan-gen writes portscan-guard, which detects
+and blocks port scans and ranks the ports offenders want; bpfc-portscanctl
+shows and controls it.
 
 %package flowmon
 Summary:        Flow monitoring on bpfc: per-flow traffic, TCP loss, encapsulations and DNS names
