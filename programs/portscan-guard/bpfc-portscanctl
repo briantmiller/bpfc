@@ -49,6 +49,16 @@ Commands:
                                  (1..32; 32 = each address alone, 24 = per /24).
   set udp-timeout SECONDS        Trust UDP replies this long after the last outgoing
                                  packet of their flow (1..86400; default 60).
+  port list                      Show the port table (ports not listed use the built-in weights).
+  port add PROTO/PORT WEIGHT|instant [dev IFACE]
+                                 Set a port's weight (0..65535; 0 = never scored, for a
+                                 port this host serves) or make it instant: one contact
+                                 blocks that address (/32). Without dev: all interfaces.
+  port del PROTO/PORT [dev IFACE]
+                                 Remove a table entry (back to the built-in weight).
+  allow list                     Show the allowlist.
+  allow add SOURCE               Never score or block sources in this prefix.
+  allow del SOURCE               Remove an allowlist entry (exactly as added).
   block SOURCE [SECONDS]         Manually block a source; default is configured duration.
   unblock SOURCE                 Clear only a source block entry.
   clear SOURCE                   Clear a source's block, current suspect score, and tracking state.
@@ -57,6 +67,14 @@ A SOURCE is an address (198.51.100.7) or a prefix (198.51.100.0/24). Host
 bits of a prefix are ignored. `block` takes /32 or the configured prefix
 length, the two a packet is checked against. For an address, `unblock` and
 `clear` act on the address's /32 entry and on the configured prefix holding it.
+
+PROTO/PORT is tcp/23, udp/161, ... A table entry replaces the built-in
+weight and instant setting of that port; `port add tcp/22 0` stops
+scoring SSH, `port add udp/1900 instant` makes SSDP instant. Built-in instant
+ports (TCP): 7 9 13 17 19 23 79 512-514 1337 2323 4444 5555 31337 37215 52869.
+Instant bans hit the /32 only, so a forged packet cannot block a whole prefix;
+allowlist DNS resolvers, routing peers and management networks so it cannot
+block them either.
 
 UDP replies are trusted only with the egress program installed on the same
 interface (examples/interfaces.d/eth0/egress/30.bpfc).
@@ -149,6 +167,125 @@ valid_src() {
 cfg_prefix() {
   local value=${CFG[5]:-0}
   if (( value >= 1 && value <= 32 )); then printf '%d' "$value"; else printf '32'; fi
+}
+
+# parse_proto_port TEXT (tcp/23): sets PP_PROTO (6 or 17), PP_NAME, PP_PORT.
+parse_proto_port() {
+  local proto=${1%%/*} port=${1#*/}
+  [[ $1 == */* ]] || return 1
+  case ${proto,,} in
+    tcp) PP_PROTO=6; PP_NAME=tcp ;;
+    udp) PP_PROTO=17; PP_NAME=udp ;;
+    *) return 1 ;;
+  esac
+  [[ $port =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || return 1
+  PP_PORT=$((10#$port))
+}
+
+# parse_dev ARGS...: sets PP_IFINDEX (0 without `dev IFACE`) and PP_DEV.
+parse_dev() {
+  PP_IFINDEX=0; PP_DEV=''
+  (( $# == 0 )) && return
+  [[ $1 == dev && $# -eq 2 ]] || die 'expected: dev IFACE'
+  [[ -r /sys/class/net/$2/ifindex ]] || die "no such interface: $2"
+  PP_IFINDEX=$(< "/sys/class/net/$2/ifindex"); PP_DEV=$2
+}
+
+ifname_of() {
+  local d
+  (( $1 == 0 )) && { printf 'all'; return; }
+  for d in /sys/class/net/*; do
+    [[ $(< "$d/ifindex") == "$1" ]] 2>/dev/null && { printf '%s' "${d##*/}"; return; }
+  done
+  printf 'ifindex %s' "$1"
+}
+
+port_cmd() {
+  local sub=${1:-} spec value key weight
+  local -A PORTS
+  shift || true
+  case $sub in
+    list)
+      (( $# == 0 )) || die 'port list takes no arguments'
+      load_map PS_PORT PORTS
+      printf '%-12s %-12s %-8s %s\n' 'INTERFACE' 'PORT' 'WEIGHT' 'INSTANT'
+      printf '%s\n' '----------------------------------------'
+      if (( ${#PORTS[@]} == 0 )); then printf '(empty: built-in weights apply)\n'; return; fi
+      for key in "${!PORTS[@]}"; do
+        value=${PORTS[$key]}
+        printf '%s\t%s/%d\t%d\t%s\n' "$(ifname_of $(( key >> 32 )))" "$(proto_name $(( (key >> 16) & 0xff )) | tr 'A-Z' 'a-z')" \
+          $(( key & 0xffff )) $(( value & 0xffff )) "$( (( value & 0x10000 )) && echo yes || echo no)"
+      done | sort -t $'\t' -k1,1 -k2,2V | while IFS=$'\t' read -r dev port weight inst; do
+        printf '%-12s %-12s %-8s %s\n' "$dev" "$port" "$weight" "$inst"
+      done ;;
+    add)
+      (( $# == 2 || $# == 4 )) || die 'usage: port add PROTO/PORT WEIGHT|instant [dev IFACE]'
+      parse_proto_port "$1" || die "expected tcp/PORT or udp/PORT: $1"
+      if [[ $2 == instant ]]; then
+        value=$(( 0x30000 | 3 ))
+      else
+        [[ $2 =~ ^[0-9]{1,5}$ ]] && (( 10#$2 <= 65535 )) || die 'weight must be 0..65535 or instant'
+        value=$(( 0x20000 | 10#$2 ))
+      fi
+      shift 2; parse_dev "$@"
+      key=$(( (PP_IFINDEX << 32) | (PP_PROTO << 16) | PP_PORT ))
+      write_map PS_PORT "$key" "$value"
+      if (( value & 0x10000 )); then
+        printf 'Set %s/%d on %s: instant (one contact blocks the address).\n' "$PP_NAME" "$PP_PORT" "${PP_DEV:-all interfaces}"
+      else
+        printf 'Set %s/%d on %s: weight %d.\n' "$PP_NAME" "$PP_PORT" "${PP_DEV:-all interfaces}" $(( value & 0xffff ))
+      fi ;;
+    del)
+      (( $# == 1 || $# == 3 )) || die 'usage: port del PROTO/PORT [dev IFACE]'
+      parse_proto_port "$1" || die "expected tcp/PORT or udp/PORT: $1"
+      shift; parse_dev "$@"
+      key=$(( (PP_IFINDEX << 32) | (PP_PROTO << 16) | PP_PORT ))
+      bpfc_capture -x PS_PORT "$key" >/dev/null 2>&1 || die "no table entry for $PP_NAME/$PP_PORT on ${PP_DEV:-all interfaces}"
+      printf 'Removed %s/%d on %s: the built-in weight applies again.\n' "$PP_NAME" "$PP_PORT" "${PP_DEV:-all interfaces}" ;;
+    *) die 'usage: port list | port add PROTO/PORT WEIGHT|instant [dev IFACE] | port del PROTO/PORT [dev IFACE]' ;;
+  esac
+}
+
+# allow_lines: the allowlist as "a.b.c.d/len" lines.
+allow_lines() {
+  bpfc_capture -r PS_ALLOW | awk '!/^#/ && NF >= 2 { print $1 }'
+}
+
+# allowed_by NET LEN: prints the allowlist prefix covering NET/LEN, if any.
+allowed_by() {
+  local p net len
+  while read -r p; do
+    [[ -n $p ]] || continue
+    parse_source "$p" || continue
+    net=$SRC_NET; len=$SRC_LEN
+    if (( len <= $2 )) && (( ($1 >> (32 - len) << (32 - len) & 0xffffffff) == net )); then
+      printf '%s' "$p"; return 0
+    fi
+  done < <(allow_lines)
+  return 1
+}
+
+allow_cmd() {
+  local sub=${1:-} text
+  shift || true
+  case $sub in
+    list)
+      (( $# == 0 )) || die 'allow list takes no arguments'
+      text=$(allow_lines)
+      if [[ -n $text ]]; then printf '%s\n' "$text" | sort -V; else printf '(empty)\n'; fi ;;
+    add|del)
+      (( $# == 1 )) || die "usage: allow $sub SOURCE"
+      parse_source "$1" || die "invalid IPv4 address or prefix: $1"
+      text="$(fmt_ip "$SRC_NET")/$SRC_LEN"
+      if [[ $sub == add ]]; then
+        bpfc_capture -w PS_ALLOW "$text" 1 >/dev/null || die "bpfc map write failed: PS_ALLOW"
+        printf 'Allowlisted %s: never scored or blocked.\n' "$text"
+      else
+        bpfc_capture -x PS_ALLOW "$text" >/dev/null 2>&1 || die "$text is not in the allowlist (remove entries exactly as listed)"
+        printf 'Removed %s from the allowlist.\n' "$text"
+      fi ;;
+    *) die 'usage: allow list | allow add SOURCE | allow del SOURCE' ;;
+  esac
 }
 
 proto_name() {
@@ -262,6 +399,8 @@ show_stats() {
   printf '  qualifying TCP SYNs observed: %s\n' "${STATS[3]:-0}"
   printf '  UDP packets observed (untrusted): %s\n' "${STATS[4]:-0}"
   printf '  trusted UDP replies passed: %s\n' "${STATS[5]:-0}"
+  printf '  instant-port contacts: %s\n' "${STATS[6]:-0}"
+  printf '  allowlisted packets passed: %s\n' "${STATS[7]:-0}"
 }
 
 # PS_UDPOUT key: (remote address << 32) | (remote port << 16) | local port.
@@ -554,6 +693,8 @@ case $command in
       age=$((10#$2))
     fi
     show_flows "$age" ;;
+  port) port_cmd "$@" ;;
+  allow) allow_cmd "$@" ;;
   udp)
     case "$*" in
       '') show_udp 0 ;;
@@ -584,6 +725,9 @@ case $command in
       seconds=$(cfg_value 1 900)
     fi
     key=$(src_key "$SRC_NET" "$SRC_LEN")
+    if covering=$(allowed_by "$SRC_NET" "$SRC_LEN"); then
+      die "$(fmt_src "$key") is allowlisted ($covering): it would never be blocked; remove it with \`allow del $covering\` first"
+    fi
     write_map PS_BLOCK "$key" "$(( $(mono_seconds) + seconds ))"
     write_map PS_BACKOFF "$key" 0
     printf 'Blocked %s for %s seconds.\n' "$(fmt_src "$key")" "$seconds" ;;

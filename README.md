@@ -564,9 +564,17 @@ bpfc-portscanctl set mode block             # monitor | block | reset
 bpfc-portscanctl set prefix 24              # track and block per /24 (default 32: per address)
 bpfc-portscanctl unblock 198.51.100.0/24    # or one address: its /32 and the /24 holding it
 bpfc-portscanctl udp                        # outgoing UDP flows whose replies are trusted
+bpfc-portscanctl allow add 192.0.2.53/32    # never score or block: resolvers, peers, management
+bpfc-portscanctl port add tcp/22 0          # a port this host serves: never scored
+bpfc-portscanctl port add tcp/6379 instant dev eth0   # one contact blocks the address (eth0 only)
+bpfc-portscanctl port list
 ```
 
 UDP has no handshake, so a DNS resolver answering from port 53 to a new client port for every query looks like a scan. The egress program records each outgoing UDP flow; a UDP packet that answers one (same remote address, remote port and local port, within `set udp-timeout`, default 60 s) is not scored and passes even while its source is blocked. Only outgoing packets keep a flow open.
+
+**Instant ports.** A TCP SYN to a port nobody legitimately uses from outside blocks that address at once, in block and reset modes: telnet (23, 2323), rexec/rlogin/rsh (512–514), the old test services (7, 9, 13, 17, 19) and finger (79), Android debug (5555), the Huawei and Realtek router exploits (37215, 52869) and backdoor defaults (4444, 1337, 31337). In monitor mode they are only counted. An instant block covers the one address (/32), never the prefix, because a forged packet can carry any source address. For the same reason, put DNS resolvers, routing peers and management networks on the allowlist: allowlisted sources are never scored or blocked, by the guard, by hand or by fail2ban.
+
+The port table overrides the built-in weights at runtime, per protocol, for all interfaces or one: a weight from 0 (never scored, for a port the host serves) to 65535, or `instant`. Databases and management APIs (Redis, memcached, Docker, MongoDB, Elasticsearch, industrial control protocols) weigh 3 by default rather than being instant, since some hosts serve them; make them instant on the interfaces where nobody should reach them.
 
 The header of the program file describes the scoring and its maps.
 

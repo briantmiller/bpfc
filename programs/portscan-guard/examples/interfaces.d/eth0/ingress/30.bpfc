@@ -23,11 +23,28 @@
 #     contact that has not been observed during WINDOW seconds. Many hosts of
 #     one prefix reaching the same port (clients behind a NAT pool reaching a
 #     web server) count that port once.
-#   * Each new service contact contributes a static risk weight: 1 for ordinary
+#   * Each new service contact contributes a risk weight: 1 for ordinary
 #     ports, 2 for selected management/data/control-plane ports, and 3 for a
 #     short list of rarely legitimate, high-risk administration/data services.
-#     These weights are transport-agnostic in this static version; dynamic,
-#     protocol-aware policy maps can replace them later.
+#     These built-in weights apply to TCP and UDP alike.
+#   * Instant ports: a TCP SYN to a port nobody legitimately uses from outside
+#     (built in: telnet 23 and 2323, rexec/rlogin/rsh 512-514, the old test
+#     services 7, 9, 13, 17, 19, finger 79, Android debug 5555, the Huawei and
+#     Realtek router exploits 37215 and 52869, backdoor defaults 4444, 1337,
+#     31337) blocks that one address (/32) at once, without waiting for the
+#     threshold, in drop and reset modes. It never blocks the whole prefix: a
+#     forged packet can carry any source address, so one packet must not be
+#     able to take out a /24. The contact also adds its weight (3) to the
+#     prefix's score as usual.
+#   * Port table (PS_PORT): overrides the built-in weight of a protocol/port,
+#     for all interfaces or for one, at runtime: a weight 0..65535 (0 = not
+#     scored, for a port this host serves), optionally instant (TCP or UDP).
+#     Managed with `bpfc-portscanctl port add|del|list`.
+#   * Allowlist (PS_ALLOW): sources in these prefixes are never scored or
+#     blocked, manual and fail2ban blocks included. Put DNS resolvers, routing
+#     peers, management and monitoring networks here, so forged packets
+#     carrying their addresses cannot get them blocked.
+#     Managed with `bpfc-portscanctl allow add|del|list`.
 #
 # Keys: NET is the source address with the host bits cleared (host order),
 # PLEN the prefix length it was taken with. SRC = (PLEN << 32) | NET names one
@@ -61,7 +78,14 @@
 #   PS_STATS   array: 0 new distinct services; 1 enforcement entries issued;
 #            2 enforcement packets (dropped or TCP-reset);
 #            3 TCP SYNs observed; 4 UDP packets observed (untrusted);
-#            5 trusted UDP replies passed.
+#            5 trusted UDP replies passed; 6 instant-port contacts (in any
+#            mode; in drop/reset each one blocks its address);
+#            7 allowlisted packets passed.
+#   PS_PORT  key=(ifindex << 32) | (protocol << 16) | port, ifindex 0 = all
+#            interfaces (the interface's own entry wins); value=0x20000
+#            (entry present) | 0x10000 (instant) | weight. No entry: the
+#            built-in weight and instant list.
+#   PS_ALLOW longest-prefix-match table of allowlisted IPv4 prefixes.
 #
 # The generic hash maps are 10,000-entry LRU maps. PS_FLOW, PS_SCORE,
 # PS_BACKOFF, and PS_LIMIT are bounded operational state, not a forensic event
@@ -89,6 +113,8 @@ const DEFAULT_UDP_TIMEOUT 60;
 array-map PS_CFG 8;
 array-map PS_STATS 8;
 hash-map PS_UDPOUT 65536;
+hash-map PS_PORT 4096;
+prefix-map PS_ALLOW 4096;
 
 # Send a TCP RST/ACK that a normal client generally interprets as a closed port.
 # The incoming SYN is rewritten in place and returned on the same interface.
@@ -186,6 +212,7 @@ define track-service PROTO PORT TCP_RESET_OK;
   decl SCORE_$UNIQUE 8;
   decl WEIGHT_$UNIQUE 8;
   decl UNTIL_$UNIQUE 8;
+  decl POLICY_$UNIQUE 8;
 
   # A source-centric tuple is used deliberately: varying TCP source ports or
   # retransmitted SYNs do not inflate the distinct-service score. The source
@@ -209,33 +236,80 @@ define track-service PROTO PORT TCP_RESET_OK;
   set map PS_LAST %SRC %RECORD_$UNIQUE;
   set map PS_LASTIP %SRC %IP;
 
-  # Atomically claim/refresh the tuple's observation time. xchg returns the
-  # previous timestamp, so parallel packets for the same tuple cannot all claim
-  # that the tuple was new.
-  calc-map xchg PS_FLOW %KEY_$UNIQUE %NOW FLOWLAST_$UNIQUE;
-
-  # Count a tuple only once per window. A missing map entry counts as new even
-  # during the first DEFAULT_WINDOW seconds after system boot.
-  if FLOWLAST_$UNIQUE eq 0;
-    set val AGE_$UNIQUE %WINDOW;
-  else;
-    set val AGE_$UNIQUE %NOW;
-    calc sub AGE_$UNIQUE %FLOWLAST_$UNIQUE;
+  # Port policy: PS_PORT for this interface, then for all interfaces, then
+  # the built-in lists. Afterwards WEIGHT holds the weight and POLICY is
+  # nonzero for an instant port. PROTO_ still holds protocol << 16.
+  get skb-ifindex WEIGHT_$UNIQUE;
+  calc lsh WEIGHT_$UNIQUE 32;
+  calc or WEIGHT_$UNIQUE %PROTO_$UNIQUE;
+  calc or WEIGHT_$UNIQUE $PORT;
+  get map PS_PORT %WEIGHT_$UNIQUE POLICY_$UNIQUE;
+  if POLICY_$UNIQUE eq 0;
+    set val WEIGHT_$UNIQUE %PROTO_$UNIQUE;
+    calc or WEIGHT_$UNIQUE $PORT;
+    get map PS_PORT %WEIGHT_$UNIQUE POLICY_$UNIQUE;
   end-if;
-  if AGE_$UNIQUE ge %WINDOW;
-    calc-map add PS_STATS 0 1;
-
-    # Each new destination service adds a static risk weight. The list is
-    # deliberately short and excludes common client-facing ports such as 80,
-    # 443, and 53. Treat it as a correlation signal, not an automatic verdict.
-    #
-    # The score key includes a fixed WINDOW-sized time bucket. This permits an
-    # atomic per-source update without a get-map/set-map race on a shared score.
-    # Scores reset at the next bucket boundary (rather than after a rolling
-    # quiet period), so a scan split exactly across a boundary can be less visible.
-
+  if POLICY_$UNIQUE ne 0;
+    set val WEIGHT_$UNIQUE %POLICY_$UNIQUE;
+    calc and WEIGHT_$UNIQUE 0xffff;
+    calc and POLICY_$UNIQUE 0x10000;
+  else;
     # Base score: any new TCP/UDP service contact.
     set val WEIGHT_$UNIQUE 1;
+
+    # Instant ports (TCP only): no legitimate client from outside.
+    when $PROTO == 6;
+      if $PORT eq 23;
+        set val POLICY_$UNIQUE 1;
+      end-if;
+      if $PORT eq 2323;
+        set val POLICY_$UNIQUE 1;
+      end-if;
+      if $PORT ge 512;
+        if $PORT le 514;
+          set val POLICY_$UNIQUE 1;
+        end-if;
+      end-if;
+      if $PORT eq 7;
+        set val POLICY_$UNIQUE 1;
+      end-if;
+      if $PORT eq 9;
+        set val POLICY_$UNIQUE 1;
+      end-if;
+      if $PORT eq 13;
+        set val POLICY_$UNIQUE 1;
+      end-if;
+      if $PORT eq 17;
+        set val POLICY_$UNIQUE 1;
+      end-if;
+      if $PORT eq 19;
+        set val POLICY_$UNIQUE 1;
+      end-if;
+      if $PORT eq 79;
+        set val POLICY_$UNIQUE 1;
+      end-if;
+      if $PORT eq 5555;
+        set val POLICY_$UNIQUE 1;
+      end-if;
+      if $PORT eq 37215;
+        set val POLICY_$UNIQUE 1;
+      end-if;
+      if $PORT eq 52869;
+        set val POLICY_$UNIQUE 1;
+      end-if;
+      if $PORT eq 4444;
+        set val POLICY_$UNIQUE 1;
+      end-if;
+      if $PORT eq 1337;
+        set val POLICY_$UNIQUE 1;
+      end-if;
+      if $PORT eq 31337;
+        set val POLICY_$UNIQUE 1;
+      end-if;
+      if POLICY_$UNIQUE ne 0;
+        set val WEIGHT_$UNIQUE 3;
+      end-if;
+    end-when;
 
     # Tier 3 (total score 3): legacy/unauthenticated or high-risk service
     # interfaces that are rarely expected from arbitrary external clients.
@@ -243,6 +317,31 @@ define track-service PROTO PORT TCP_RESET_OK;
       set val WEIGHT_$UNIQUE 3;
     end-if;
     if $PORT eq 2375;
+      set val WEIGHT_$UNIQUE 3;
+    end-if;
+    if $PORT eq 2376;
+      set val WEIGHT_$UNIQUE 3;
+    end-if;
+    if $PORT eq 4243;
+      set val WEIGHT_$UNIQUE 3;
+    end-if;
+    if $PORT eq 5984;
+      set val WEIGHT_$UNIQUE 3;
+    end-if;
+    if $PORT eq 8291;
+      set val WEIGHT_$UNIQUE 3;
+    end-if;
+    # Industrial control: Modbus, Siemens S7, DNP3, EtherNet/IP.
+    if $PORT eq 502;
+      set val WEIGHT_$UNIQUE 3;
+    end-if;
+    if $PORT eq 102;
+      set val WEIGHT_$UNIQUE 3;
+    end-if;
+    if $PORT eq 20000;
+      set val WEIGHT_$UNIQUE 3;
+    end-if;
+    if $PORT eq 44818;
       set val WEIGHT_$UNIQUE 3;
     end-if;
     if $PORT eq 6379;
@@ -317,6 +416,36 @@ define track-service PROTO PORT TCP_RESET_OK;
     if $PORT eq 27017;
       set val WEIGHT_$UNIQUE 2;
     end-if;
+  end-if;
+
+  # Atomically claim/refresh the tuple's observation time. xchg returns the
+  # previous timestamp, so parallel packets for the same tuple cannot all claim
+  # that the tuple was new.
+  calc-map xchg PS_FLOW %KEY_$UNIQUE %NOW FLOWLAST_$UNIQUE;
+
+  # Count a tuple only once per window. A missing map entry counts as new even
+  # during the first DEFAULT_WINDOW seconds after system boot.
+  if FLOWLAST_$UNIQUE eq 0;
+    set val AGE_$UNIQUE %WINDOW;
+  else;
+    set val AGE_$UNIQUE %NOW;
+    calc sub AGE_$UNIQUE %FLOWLAST_$UNIQUE;
+  end-if;
+  # Weight 0 (a port this host serves): recorded but never scored.
+  if WEIGHT_$UNIQUE eq 0;
+    set val AGE_$UNIQUE 0;
+  end-if;
+  if AGE_$UNIQUE ge %WINDOW;
+    calc-map add PS_STATS 0 1;
+
+    # Each new destination service adds a static risk weight. The list is
+    # deliberately short and excludes common client-facing ports such as 80,
+    # 443, and 53. Treat it as a correlation signal, not an automatic verdict.
+    #
+    # The score key includes a fixed WINDOW-sized time bucket. This permits an
+    # atomic per-source update without a get-map/set-map race on a shared score.
+    # Scores reset at the next bucket boundary (rather than after a rolling
+    # quiet period), so a scan split exactly across a boundary can be less visible.
 
     # Atomically add this contact's weight to the source score for the current
     # fixed time bucket. SCORE_OLD is the exact pre-increment value, even when
@@ -375,6 +504,37 @@ define track-service PROTO PORT TCP_RESET_OK;
       end-if;
     end-if;
   end-if;
+  # Instant port: block this address (/32, never the prefix) now. In monitor
+  # mode it is only counted. The contact was scored above like any other.
+  if POLICY_$UNIQUE ne 0;
+    calc-map add PS_STATS 6 1;
+    if MODE ne 0;
+      set val KEY_$UNIQUE 32;
+      calc lsh KEY_$UNIQUE 32;
+      calc or KEY_$UNIQUE %IP;
+      set val UNTIL_$UNIQUE %NOW;
+      if BLOCK_SECS ge %MAX_BLOCK_SECS;
+        calc add UNTIL_$UNIQUE %MAX_BLOCK_SECS;
+      else;
+        calc add UNTIL_$UNIQUE %BLOCK_SECS;
+      end-if;
+      set map PS_BLOCK %KEY_$UNIQUE %UNTIL_$UNIQUE;
+      set map PS_BACKOFF %KEY_$UNIQUE 0;
+      calc-map add PS_STATS 1 1;
+      if LOG ne 0;
+        debug-log ps_instant;
+      end-if;
+      if MODE eq 1;
+        drop;
+      else;
+        when $TCP_RESET_OK;
+          set val RESPOND 1;
+        otherwise;
+          drop;
+        end-when;
+      end-if;
+    end-if;
+  end-if;
 end-define;
 
 # This guard occurs before protocol classification. A blocked source therefore
@@ -399,6 +559,12 @@ match ip;
   decl ENFORCE_SECS 8;
   decl RESPOND 1;
   decl BLOCK_TCP_FLAGS 1;
+
+  # Allowlisted sources are never scored or blocked.
+  match ip-src in PS_ALLOW;
+    calc-map add PS_STATS 7 1;
+    continue;
+  end-match;
 
   set val RESPOND 0;
   get time NOW;

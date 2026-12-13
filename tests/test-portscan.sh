@@ -40,10 +40,13 @@ RMAC=$(ip -n PR -o link show pr0 | sed 's/.*link\/ether \([0-9a-f:]*\).*/\1/')
 R() { ip netns exec PR "$@"; }
 send() { ip netns exec PA python3 -I $SEND pa0 $RMAC "$@"; sleep 0.3; }
 CTL() { R "$CTL_BIN" --bpfc $BPFC --map-dir $MAPS "$@"; }
-# the guard at 10; priority 200 counts what it let through, per source address
+# the guard at 30; priority 200 counts what it let through, per source address
 attach() {
 	R $BPFC -m $MAPS -i pr0 -d ingress -p 30 -f "${1:-$PROG}" >/dev/null || test_fail "attach guard"
 	R $BPFC -m $MAPS -i pr0 -d ingress -p 200 "match ip; count PASS ip-src; end-match" >/dev/null || test_fail "attach counter"
+	# Scores count in fixed windows; a one-day window keeps a test's contacts
+	# from straddling a window boundary, which splits a score in two.
+	CTL set window 86400 >/dev/null
 }
 reset() { R $BPFC -i pr0 -c; R $BPFC -i pr0 -d egress -c; rm -f $MAPS/[A-Z]*; }
 AMAC=$(ip -n PA -o link show pa0 | sed 's/.*link\/ether \([0-9a-f:]*\).*/\1/')
@@ -215,5 +218,79 @@ check "and is tracked as a contact" has status '^10\.77\.55\.55 +TRACKING'
 check "udp --all lists it expired" eval 'CTL udp --all | grep -qE "^10\.77\.55\.55 +123 +46000 .* expired"'
 
 R $BPFC -i pr0 -d egress -c
+echo "== instant ports"
+reset; attach
+CTL set prefix 24 >/dev/null
+syn 10.77.61.1 23
+check "monitor: an instant port only counts" [ "$(passed 10.77.61.1)" -eq 1 ]
+check "monitor: no block" hasnt status '^10\.77\.61\.1 +BLOCKED'
+check "stats: 1 instant-port contact" [ "$(stat 'instant-port contacts')" -eq 1 ]
+CTL set mode block >/dev/null
+syn 10.77.60.1 23
+check "one SYN to tcp/23 blocks the address" has status '^10\.77\.60\.1 +BLOCKED'
+check "  and the SYN itself was dropped" [ "$(passed 10.77.60.1)" -eq 0 ]
+syn 10.77.60.2 80
+check "  a forged-looking single packet never blocks the /24 (neighbour passes)" [ "$(passed 10.77.60.2)" -eq 1 ]
+check "  the /24 is scored as usual (telnet 3 + port 80 1)" has status '^10\.77\.60\.0/24 +TRACKING +4 '
+syn 10.77.60.1 80
+check "  the blocked address stays dropped" [ "$(passed 10.77.60.1)" -eq 0 ]
+for p in 2323 513 5555 37215 31337 79 19; do syn 10.77.65.$((p % 250 + 1)) $p; done
+n=0; for p in 2323 513 5555 37215 31337 79 19; do n=$(( n + $(passed 10.77.65.$((p % 250 + 1))) )); done
+check "built-in instant ports 2323 513 5555 37215 31337 79 19 all blocked ($n passed)" [ $n -eq 0 ]
+send proto=udp,src=10.77.66.1,dst=10.66.0.2,dport=23
+check "UDP 23 is not instant by default" [ "$(passed 10.77.66.1)" -eq 1 ]
+syn 10.77.66.2 22
+check "a weight-2 port is not instant" [ "$(passed 10.77.66.2)" -eq 1 ]
+# reset mode: count TCP arriving back at PA (only the guard's RST/ACK replies).
+# len=0: the guard resets only SYNs without data and drops the others.
+ip netns exec PA $BPFC -m $MAPS -i pa0 -d ingress -p 10 "match ip; match tcp; count RSTBACK ip-src; end-match; end-match" >/dev/null || test_fail "attach RST counter"
+CTL set mode reset >/dev/null
+send proto=tcp,tcpflags=2,src=10.77.69.1,dst=10.66.0.2,sport=33333,dport=23,len=0
+check "reset mode: a telnet SYN gets a TCP reset back" [ "$($BPFC -m $MAPS -r RSTBACK | awk '$3 == "0x000000000a420002" { print $6 }' | xargs printf '%d')" -eq 1 ]
+check "  and its address is blocked" has status '^10\.77\.69\.1 +TCP-RST'
+ip netns exec PA $BPFC -i pa0 -c
+CTL set mode block >/dev/null
+
+echo "== port table"
+check "port add udp/1900 instant" eval 'CTL port add udp/1900 instant | grep -q "instant"'
+send proto=udp,src=10.77.62.1,dst=10.66.0.2,dport=1900
+check "  a UDP 1900 packet now blocks its address" has status '^10\.77\.62\.1 +BLOCKED'
+CTL port add tcp/23 1 >/dev/null
+syn 10.77.67.1 23
+check "port add tcp/23 1: telnet no longer instant" [ "$(passed 10.77.67.1)" -eq 1 ]
+check "  and weighs 1" has status '^10\.77\.67\.0/24 +TRACKING +1 '
+CTL port del tcp/23 >/dev/null
+syn 10.77.67.9 23
+check "port del tcp/23: instant again" [ "$(passed 10.77.67.9)" -eq 0 ]
+check "port del of a missing entry fails" fails port del tcp/23
+CTL port add tcp/22 0 >/dev/null
+syn 10.77.63.1 22
+check "port add tcp/22 0: SSH is not scored" has status '^10\.77\.63\.0/24 +ALLOWED +0 '
+CTL port add tcp/2323 0 dev pr0 >/dev/null
+syn 10.77.68.1 2323
+check "port add tcp/2323 0 dev pr0: the interface entry wins" [ "$(passed 10.77.68.1)" -eq 1 ]
+check "port list" eval 'CTL port list | grep -qE "^pr0 +tcp/2323 +0 +no" && CTL port list | grep -qE "^all +udp/1900 +3 +yes" && CTL port list | grep -qE "^all +tcp/22 +0 +no"'
+check "port add: bad protocol refused" fails port add icmp/1 2
+check "port add: bad weight refused" fails port add tcp/80 70000
+check "port add: unknown interface refused" fails port add tcp/80 2 dev nosuch0
+
+echo "== allowlist"
+check "allow add 10.77.53.0/24" eval 'CTL allow add 10.77.53.9/24 | grep -q "Allowlisted 10.77.53.0/24"'
+syn 10.77.53.53 23
+check "a forged telnet SYN from an allowlisted resolver passes" [ "$(passed 10.77.53.53)" -eq 1 ]
+check "  and blocks nothing" hasnt status '^10\.77\.53\.'
+scan 10.77.53 15 47000
+n=0; for i in $(seq 1 15); do n=$(( n + $(passed 10.77.53.$i) )); done
+check "a 15-port scan from the allowlisted /24 passes ($n)" [ $n -eq 15 ]
+check "stats: allowlisted packets counted" [ "$(stat 'allowlisted packets')" -eq 16 ]
+check "block of an allowlisted address refused" fails block 10.77.53.53
+check "allow list" eval 'CTL allow list | grep -qx "10.77.53.0/24"'
+check "allow del of an entry not listed fails" fails allow del 10.77.53.0/25
+CTL allow del 10.77.53.0/24 >/dev/null
+syn 10.77.53.53 23
+check "after allow del, telnet blocks it again" has status '^10\.77\.53\.53 +BLOCKED'
+CTL port del tcp/22 >/dev/null; CTL port del udp/1900 >/dev/null; CTL port del tcp/2323 dev pr0 >/dev/null
+
+
 R $BPFC -i pr0 -c
 tests_exit
