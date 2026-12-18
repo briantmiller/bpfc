@@ -6742,6 +6742,29 @@ void compile_remove_l2(int len, const char *etype) {
     }
 }
 
+/*
+ * del-head-bytes <len>
+ * The counterpart of add-head-bytes: removes <len> bytes (1-9000) from the
+ * front of the packet. On a device without an Ethernet header ($L3OFF 0:
+ * tun, raw IP, raw HDLC, ...) the skb has no MAC header (mac_len 0), so
+ * bpf_skb_adjust_room in MAC mode removes the bytes at the front without
+ * copying the packet; skb->protocol must be IPv4 or IPv6 and stays as it
+ * is (raw HDLC marks every received frame IPv4). If the kernel refuses,
+ * the program ends (continue) with the packet unchanged, as for remove-l2.
+ * Behind an Ethernet header, and in XDP, it is "del-bytes 0 <len>".
+ */
+void compile_del_head_bytes(int len) {
+    if (len <= 0 || len > 9000) { fprintf(stderr, "Error: del-head-bytes length must be 1-9000\n"); exit(1); }
+    if (is_xdp || l3off != 0) { compile_delete_bytes_buffered(0, len); return; }
+    emit(BPF_MOV64_REG(BPF_REG_1, BPF_REG_6));
+    emit(BPF_MOV64_IMM(BPF_REG_2, -len));
+    emit(BPF_MOV64_IMM(BPF_REG_3, BPF_ADJ_ROOM_MAC));
+    emit(BPF_MOV64_IMM(BPF_REG_4, 0));
+    emit(BPF_CALL_FUNC(BPF_FUNC_skb_adjust_room));
+    add_safety_jump();
+    emit(((struct bpf_insn){.code=BPF_JMP|BPF_JNE|BPF_K, .dst_reg=BPF_REG_0, .imm=0}));
+}
+
 /* get cpu <VAR>: number of the CPU running the program (4 bytes). */
 void compile_get_cpu(const char *var) {
     int off = allocate_var(var, 4);
@@ -7982,6 +8005,7 @@ void help(const char *arg0) {
 	"add-bytes <off> <len>"		,"insert len bytes at offset in the packet",
 	"del-bytes <off> <len>"		,"delete len bytes at offset in the packet",
 	"add-head-bytes <len>"		,"add len bytes to the beginning of the packet",
+	"del-head-bytes <len>"		,"remove len bytes from the beginning of the packet (IPv4/IPv6 on devices without an Ethernet header: no copy)",
 	"add-l2-bytes <len>"		,"insert len bytes right after the Ethernet header (add-bytes 14 <len>)",
 	"del-l2-bytes <len>"		,"delete len bytes right after the Ethernet header (del-bytes 14 <len>)",
 	"fill-bytes <off> <len> <byte>"	,"overwrite 1-64 packet bytes with one value (each may be a %VAR); checksums are not updated",
@@ -10665,7 +10689,7 @@ static int check_word_count(char **tok, int t, int phase) {
         {"tcp-option", 3, 4}, {"fill-bytes", 4, 4}, {"decl", 3, 3}, {"free", 2, 2},
         {"push-eth", 3, 3}, {"pop-eth", 1, 1}, {"push-vlan", 2, 3}, {"pop-vlan", 1, 1}, {"push-qinq", 3, 5},
         {"encap-mpls", 5, 5}, {"decap-mpls", 1, 1}, {"encap-gre", 7, 7}, {"decap-gre", 1, 1},
-        {"add-l2-bytes", 2, 2}, {"del-l2-bytes", 2, 2}, {"add-head-bytes", 2, 2},
+        {"add-l2-bytes", 2, 2}, {"del-l2-bytes", 2, 2}, {"add-head-bytes", 2, 2}, {"del-head-bytes", 2, 2},
         {"add-bytes", 3, 3}, {"del-bytes", 3, 3},
         {"recalc-tcp-csum", 1, 3}, {"recalc-udp-csum", 1, 3}, {"calc-csum", 3, 5},
         {"ip-frag", 3, 4}, {"ip-defrag", 1, 1}, {"debug-log", 2, 32},
@@ -11416,7 +11440,7 @@ static int process_cmd_1(char *cmd, const char *dir) {
 	else if (strcmp(op, "add-l2-bytes")==0 && t>1) compile_insert_bytes(14, atoi(a1));
         else if (strcmp(op, "del-l2-bytes") == 0 && t > 1) compile_delete_bytes_buffered(14, atoi(a1));
 	else if (strcmp(op, "add-head-bytes") == 0 && t > 1) compile_add_head_bytes(a1);
-	//else if (strcmp(op, "del-head-bytes") == 0 && t > 1) compile_del_head_bytes(a1);
+	else if (strcmp(op, "del-head-bytes") == 0 && t > 1) compile_del_head_bytes(atoi(a1));
         else if (strcmp(op, "add-bytes")==0 && t>2) compile_insert_bytes(atoi(a1), atoi(a2));
         else if (strcmp(op, "del-bytes")==0 && t>2) compile_delete_bytes_buffered(atoi(a1), atoi(a2));
 	else if (strcmp(op, "recalc-tcp-csum") == 0) compile_l4_csum(0, NULL, t > 1 ? atoi(a1) : l3off, t > 2 ? atoi(a2) : 9000);
@@ -12960,11 +12984,13 @@ int main(int argc, char **argv) {
     }
     /* $L3OFF: where the IP header starts. 0 on device types whose packets
      * start with it (TC sees no link-layer header): none (tun, wireguard),
-     * GRE, IP6GRE, IPIP, IP6 tunnel, SIT, raw IP, PPP. -s L3OFF= wins. */
+     * GRE, IP6GRE, IPIP, IP6 tunnel, SIT, raw IP, PPP, raw HDLC (generic
+     * HDLC in "hdlc" mode: no header in the skb). -s L3OFF= wins. */
     {
         const char *ty = pp_const_value("IFTYPE");
         int t = ty ? atoi(ty) : 1;
-        int raw = t == 65534 || t == 778 || t == 823 || t == 768 || t == 769 || t == 776 || t == 519 || t == 512;
+        int raw = t == 65534 || t == 778 || t == 823 || t == 768 || t == 769 || t == 776 || t == 519 || t == 512 ||
+                  t == 518 /* ARPHRD_RAWHDLC */;
         pp_set_const("L3OFF", raw ? "0" : "14", 0, NULL);
         const char *l3 = pp_const_value("L3OFF");
         if (strcmp(l3, "0") && strcmp(l3, "14")) {

@@ -335,6 +335,9 @@ ok CC-decap-gre          "decap-gre"
 ok CC-encap-mpls         "encap-mpls label 16 bos 1"
 ok CC-decap-mpls         "decap-mpls"
 ok CC-add-head-bytes     "add-head-bytes 4"
+ok CC-del-head-bytes     "del-head-bytes 4"
+same CC-del-head-bytes-eth "del-head-bytes 4" "del-bytes 0 4"
+bad CC-err-del-head-bytes-len "del-head-bytes length must be 1-9000" "del-head-bytes 0"
 ok CC-add-bytes          "add-bytes 42 8"
 ok CC-add-l2-bytes       "add-l2-bytes 4"
 ok CC-insert-l2          "insert-l2 8 0x88b5"
@@ -460,6 +463,11 @@ okx CC-raw-icmp-gre        $R "match icmp; set icmp-type 0; end-match; match gre
 okx CC-raw-from-iftype     -s IFTYPE=778 "match ip; match ip-proto 47; drop"
 out=$("$BPFC" -s IFTYPE=65534 -E 'debug-log $L3OFF' 2>&1); check CC-raw-l3off-tun [ "$out" == "debug-log 0;" ]
 out=$("$BPFC" -s IFTYPE=1 -E 'debug-log $L3OFF' 2>&1);     check CC-raw-l3off-eth [ "$out" == "debug-log 14;" ]
+out=$("$BPFC" -s IFTYPE=518 -E 'debug-log $L3OFF' 2>&1);   check CC-raw-l3off-rawhdlc [ "$out" == "debug-log 0;" ]
+okx CC-raw-del-head-bytes  $R "del-head-bytes 4; match ip; continue"
+"$BPFC" $R "del-head-bytes 4" >/dev/null && mv output.bpf a.bpf
+"$BPFC" $R "remove-l2 4" -s L3OFF=14 >/dev/null 2>&1
+check CC-raw-del-head-bytes-is-adjust-room cmp -s a.bpf output.bpf
 out=$("$BPFC" -E 'debug-log $L3OFF' 2>&1);                 check CC-raw-l3off-default [ "$out" == "debug-log 14;" ]
 "$BPFC" "match tcp; match tcp-dst 80; set ip-tos 4" >/dev/null && mv output.bpf a.bpf
 "$BPFC" -s L3OFF=14 "match tcp; match tcp-dst 80; set ip-tos 4" >/dev/null

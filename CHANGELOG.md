@@ -165,6 +165,11 @@ any that fail or warn. A program that no longer compiles keeps running its
 - flowmon reads the flow inside encapsulations (see Incompatible changes),
   and `bpfc-flows` shows the layers in a new ENCAP column (`encap` in
   `--json`/`--csv`), with `--filter encap=gre|none` and `--sort encap`.
+- Raw HDLC interfaces (generic HDLC in `hdlc` mode, device type 518) start
+  with the IP header: `$L3OFF` is 0 on them, as on tun or PPP.
+- `del-head-bytes <len>`, the counterpart of `add-head-bytes`: on devices
+  without an Ethernet header it removes bytes at the front without copying
+  the packet (`bpf_skb_adjust_room`).
 
 ### Fixed
 - `get` of a field into a variable wider than the field (see Byte order).
