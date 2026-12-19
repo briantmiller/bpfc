@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-18)
 
 0.2.0 changes what some bpfc programs mean, and refuses some that 0.1.x
 accepted. When you upgrade, the packages run `bpfcctl check`. It regenerates

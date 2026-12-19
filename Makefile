@@ -1,5 +1,5 @@
-VERSION   ?= 0.1.1
-RELEASE   ?= 7
+VERSION   ?= 0.2.0
+RELEASE   ?= 1
 
 CC        ?= gcc
 CFLAGS    ?= -O2 -g

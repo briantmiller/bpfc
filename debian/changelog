@@ -1,9 +1,8 @@
-bpfc (0.1.1-1) UNRELEASED; urgency=medium
+bpfc (0.2.0-1) unstable; urgency=medium
 
-  * Initial GitHub release
-  * Initial GitHub release
+  * New upstream release.
 
- -- millerbt <brianthomasmiller@gmail.com>  Mon, 23 Nov 2026 14:57:16 -0500
+ -- millerbt <brianthomasmiller@gmail.com>  Fri, 18 Dec 2026 23:06:21 -0500
 
 bpfc (0.1.1-1) unstable; urgency=medium
 

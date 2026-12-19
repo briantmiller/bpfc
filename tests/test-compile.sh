@@ -212,7 +212,6 @@ bad CC-err-slice-cmp-fit   "does not fit in the slice"     "get ip6-src S; if S[
 bad CC-err-slice-cmp-16    "a 16-byte variable is not a number" "get ip6-src S; if S[0:8] eq %S; drop; end-if"
 bad CC-err-slice-cmp-index "index outside the variable"    "decl A 4; if A[4] eq 1; drop; end-if"
 bad CC-err-slice-cmp-num   "not a number or MAC"           "decl A 4; if A[0] eq abc; drop; end-if"
-bad CC-err-slice-in-map    "only supported in set val, if" "decl A 4; set map M %A[0:1] 1"
 # ==, !=, <, >, <=, >= are eq, ne, lt, gt, le, ge: the same bytecode
 for pair in "==:eq" "!=:ne" "<:lt" ">:gt" "<=:le" ">=:ge"; do
 	a=${pair%%:*}; k=${pair#*:}
@@ -245,7 +244,7 @@ ok  CC-comment-hash          "match tcp; drop; end-match # done"
 ok  CC-comment-slashes       "match tcp; drop; end-match // done"
 ok  CC-comment-mid-line      "match tcp; # drop; end-match"
 # where the error is: file and line, also inside an include and a macro
-printf 'decl T 4;   # a comment\nset val T 7; // another\n# whole line\nset map M 0 %%T; drop now;\n' > loc.bpfc
+printf 'decl T 4;   # a comment\nset val T 7; // another\n# whole line\ncalc add T 1; drop now;\n' > loc.bpfc
 bad CC-err-location-file     "at loc.bpfc:4: drop now"       -f loc.bpfc
 printf 'decl T 4\nset val T 7\n' > nosemi.bpfc
 bad CC-err-location-nosemi   "at nosemi.bpfc:1: decl T 4 set val T 7" -f nosemi.bpfc
@@ -359,7 +358,7 @@ nowarn() {
 	if [ $rc -eq 0 ] && [[ "$out" != *"Warning:"* ]]; then test_pass "$1"
 	else test_fail "$1"; echo "    $2"; echo "$out" | grep -m2 -E "Warning|Error" | sed 's/^/    /'; fi
 }
-nowarn CC-nowarn-bswap-after-use "get tcp-src P; set map M 0 %P; calc bswap P"
+nowarn CC-nowarn-bswap-after-use "get tcp-src P; set tcp-dst %P; calc bswap P"
 nowarn CC-nowarn-bswap-bytes     "get bytes 26 4 B; calc bswap B"
 nowarn CC-nowarn-bswap-time      "get time T; calc bswap T"
 nowarn CC-nowarn-bswap-twice     "get ip-dst K; calc add K 0; calc bswap K"
@@ -678,6 +677,9 @@ for p in "set map M 1 5" "get map M 1 V" "calc-map add M 1 1" "calc-map xchg M 1
 	if out=$("$BPFC" $M "$p" 2>&1) && [[ "$out" == *Compiled* ]]; then test_pass "CC-map-$n ($p)"
 	else test_fail "CC-map-$n ($p)"; echo "$out" | grep -v -i pin | head -3 | sed 's/^/    /'; fi
 done
+# checks that name a map (they create it, so they need the map access above)
+bad CC-err-slice-in-map    "only supported in set val, if" $M "decl A 4; set map M %A[0:1] 1"
+nowarn CC-nowarn-bswap-after-map $M "get tcp-src P; set map M 0 %P; calc bswap P"
 
 # map commands: forms and errors (coverage)
 okm() { local n=$1; shift; local out; if out=$("$BPFC" $M "$@" 2>&1) && [[ "$out" == *Compiled* ]]; then test_pass "$n"; else test_fail "$n"; echo "$out" | grep -v -i pin | head -3 | sed 's/^/    /'; fi; }

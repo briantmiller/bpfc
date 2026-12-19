@@ -362,7 +362,7 @@ Here `flowmon` from `%all%` is on every interface, two interfaces opt out of it 
 
 ```
 # bpfcctl
-bpfcd: running (pid 120, version 0.1.1), started 2026-11-23 10:46:19, last reload 2026-11-23 10:47:21
+bpfcd: running (pid 120, version 0.2.0), started 2026-11-23 10:46:19, last reload 2026-11-23 10:47:21
 programs: /etc/bpfc/interfaces.d    external changes: reinstall
 
 IFACE     DIR       PRIO  NAME                                             STATUS                 PROG  TAG               KERNEL    FILE
