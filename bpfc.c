@@ -4568,6 +4568,564 @@ void compile_set_var(const char *dst_var, const char *src_val) {
     }
 }
 
+/* ----------------------------------------------------------------------
+ * calc <VAR> = <expression>
+ *
+ * Runtime arithmetic on variables, with C operators and C precedence:
+ *   ( )  unary - + ~ !  * / %  + -  << >>  < <= > >=  == !=  &  ^  |  &&  ||  ?:
+ * Operands are variables (X or %X), slices (%X[0:2]), numbers (decimal,
+ * 0x hex), MACs (02:11:22:33:44:55) and IPv4 addresses (10.1.2.3, as the
+ * number 0x0a010203). $CONSTs are already numbers when this runs.
+ *
+ * The math is unsigned 64-bit; the result is cut to the destination's size
+ * when it is stored (a warning says so when bits can be lost). Constant
+ * parts are folded at compile time. Like calc div/mod, dividing by a
+ * constant 0 or shifting by a constant of 64 or more is an error; a
+ * variable divisor of 0 gives the kernel's result (x / 0 = 0, x % 0 = x)
+ * and a variable shift count uses its low 6 bits.
+ *
+ * Code: values live in R1..R4 and R0 (Sethi-Ullman order, so the operand that
+ * needs more registers goes first); R5 is the scratch for loads, masks and
+ * a spilled operand. An expression that needs more than five registers
+ * spills to stack scratch below the variables. R6-R9 are not touched.
+ * ---------------------------------------------------------------------- */
+#ifndef BPF_NEG
+#define BPF_NEG 0x80
+#endif
+static int var_declared(const char *name);
+
+enum { EX_NUM, EX_VAR, EX_UN, EX_BIN, EX_TERN };
+enum { XO_MUL, XO_DIV, XO_MOD, XO_ADD, XO_SUB, XO_SHL, XO_SHR, XO_LT, XO_LE, XO_GT, XO_GE,
+       XO_EQ, XO_NE, XO_BAND, XO_XOR, XO_BOR, XO_LAND, XO_LOR, XO_NEG, XO_NOT, XO_LNOT };
+
+#define EX_MAX_NODES 512
+struct exnode { int kind, op, a, b, c; uint64_t v; struct vslice sl; };
+static struct exnode exn[EX_MAX_NODES];
+static int exn_count;
+static const char *ex_p;          /* the parser's position */
+static char ex_what[400];         /* "calc X = ..." for messages */
+
+static void ex_err(const char *why) __attribute__((noreturn));
+static void ex_err(const char *why) {
+    while (*ex_p == ' ' || *ex_p == '\t' || *ex_p == '\n' || *ex_p == '\r') ex_p++;
+    if (*ex_p) fprintf(stderr, "Error: %s: %s, at '%.24s'\n", ex_what, why, ex_p);
+    else fprintf(stderr, "Error: %s: %s, at the end\n", ex_what, why);
+    exit(1);
+}
+static void ex_skip(void) { while (*ex_p == ' ' || *ex_p == '\t' || *ex_p == '\n' || *ex_p == '\r') ex_p++; }
+
+static int ex_new(int kind) {
+    if (exn_count >= EX_MAX_NODES) ex_err("expression too long");
+    memset(&exn[exn_count], 0, sizeof(exn[0]));
+    exn[exn_count].kind = kind;
+    return exn_count++;
+}
+static int ex_num(uint64_t v) { int n = ex_new(EX_NUM); exn[n].v = v; return n; }
+
+static int xo_is_cmp(int op) { return op >= XO_LT && op <= XO_NE; }
+
+/* the value of a constant operation (the checks the kernel would make) */
+static uint64_t ex_fold(int op, uint64_t a, uint64_t b) {
+    switch (op) {
+    case XO_MUL: return a * b;
+    case XO_DIV: return a / b;            /* b != 0: checked by ex_bin */
+    case XO_MOD: return a % b;
+    case XO_ADD: return a + b;
+    case XO_SUB: return a - b;
+    case XO_SHL: return a << b;
+    case XO_SHR: return a >> b;
+    case XO_LT: return a < b;
+    case XO_LE: return a <= b;
+    case XO_GT: return a > b;
+    case XO_GE: return a >= b;
+    case XO_EQ: return a == b;
+    case XO_NE: return a != b;
+    case XO_BAND: return a & b;
+    case XO_XOR: return a ^ b;
+    case XO_BOR: return a | b;
+    case XO_LAND: return a && b;
+    case XO_LOR: return a || b;
+    case XO_NEG: return (uint64_t)0 - a;
+    case XO_NOT: return ~a;
+    default: return !a;                   /* XO_LNOT */
+    }
+}
+
+static int ex_bin(int op, int a, int b) {
+    if (exn[b].kind == EX_NUM) {
+        if ((op == XO_DIV || op == XO_MOD) && exn[b].v == 0) {
+            fprintf(stderr, "Error: %s: %s by 0 (the kernel would refuse the program)\n",
+                    ex_what, op == XO_DIV ? "division" : "remainder");
+            exit(1);
+        }
+        if ((op == XO_SHL || op == XO_SHR) && exn[b].v >= 64) {
+            fprintf(stderr, "Error: %s: a shift by 0 to 63 bits (the kernel would refuse %llu)\n",
+                    ex_what, (unsigned long long)exn[b].v);
+            exit(1);
+        }
+        if (exn[a].kind == EX_NUM) return ex_num(ex_fold(op, exn[a].v, exn[b].v));
+    }
+    int n = ex_new(EX_BIN);
+    exn[n].op = op; exn[n].a = a; exn[n].b = b;
+    return n;
+}
+static int ex_un(int op, int a) {
+    if (exn[a].kind == EX_NUM) return ex_num(ex_fold(op, exn[a].v, 0));
+    int n = ex_new(EX_UN);
+    exn[n].op = op; exn[n].a = a;
+    return n;
+}
+
+static int ex_ishex(char c) { return isxdigit((unsigned char)c); }
+/* a MAC at p (xx:xx:xx:xx:xx:xx, not followed by more of a word) */
+static int ex_mac_at(const char *p) {
+    for (int i = 0; i < 17; i++) {
+        if (i % 3 == 2) { if (p[i] != ':') return 0; }
+        else if (!ex_ishex(p[i])) return 0;
+    }
+    return !(isalnum((unsigned char)p[17]) || p[17] == '_' || p[17] == ':' || p[17] == '.');
+}
+
+static int ex_parse(void);
+
+static int ex_primary(void) {
+    ex_skip();
+    char c = *ex_p;
+    if (c == '(') {
+        ex_p++;
+        int n = ex_parse();
+        ex_skip();
+        if (*ex_p != ')') ex_err("missing ')'");
+        ex_p++;
+        return n;
+    }
+    if (c == '-' || c == '+' || c == '~' || c == '!') {
+        ex_p++;
+        int a = ex_primary();
+        if (c == '+') return a;
+        return ex_un(c == '-' ? XO_NEG : c == '~' ? XO_NOT : XO_LNOT, a);
+    }
+    if (ex_mac_at(ex_p)) {
+        char m[18];
+        memcpy(m, ex_p, 17); m[17] = 0;
+        ex_p += 17;
+        return ex_num(mac_number(m));
+    }
+    if (isdigit((unsigned char)c)) {
+        const char *q = ex_p;
+        while (isalnum((unsigned char)*q) || *q == '.' || *q == '_') q++;
+        char w[64];
+        if (q - ex_p >= (long)sizeof(w)) ex_err("number too long");
+        memcpy(w, ex_p, q - ex_p); w[q - ex_p] = 0;
+        if (strchr(w, '.')) {                       /* an IPv4 address */
+            struct in_addr ia;
+            if (inet_pton(AF_INET, w, &ia) != 1) ex_err("not a number or an IPv4 address");
+            ex_p = q;
+            return ex_num(ntohl(ia.s_addr));
+        }
+        errno = 0;
+        char *end;
+        unsigned long long v = strtoull(w, &end, 0);
+        if (*end || errno) ex_err("not a number (decimal, 0x hex, a MAC or an IPv4 address)");
+        ex_p = q;
+        return ex_num(v);
+    }
+    if (c == '%' || isalpha((unsigned char)c) || c == '_') {
+        const char *s = ex_p + (c == '%');
+        const char *q = s;
+        if (!(isalpha((unsigned char)*q) || *q == '_')) ex_err("a variable name after %");
+        while (isalnum((unsigned char)*q) || *q == '_') q++;
+        char name[64];
+        if (q - s >= 32) ex_err("variable name too long");
+        memcpy(name, s, q - s); name[q - s] = 0;
+        char tok[128];
+        snprintf(tok, sizeof(tok), "%s", name);
+        if (*q == '[') {
+            const char *close = strchr(q, ']');
+            if (!close) { ex_p = q; ex_err("missing ']'"); }
+            if (close - q + strlen(name) + 1 >= sizeof(tok)) { ex_p = q; ex_err("slice too long"); }
+            snprintf(tok, sizeof(tok), "%s%.*s", name, (int)(close - q + 1), q);
+            q = close + 1;
+        }
+        if (!var_declared(name)) {
+            fprintf(stderr, "Error: %s: '%s' is not a declared variable (declare it with decl or get "
+                            "first; a constant is written $%s)\n", ex_what, name, name);
+            exit(1);
+        }
+        int n = ex_new(EX_VAR);
+        slice_ctx = ex_what;
+        parse_vslice(tok, &exn[n].sl);
+        slice_ctx = "set val";
+        if (exn[n].sl.size == 16 && !exn[n].sl.has) {
+            fprintf(stderr, "Error: %s: %s is 16 bytes (an IPv6 address), not a number: use a slice of "
+                            "at most 8 bytes, such as %s[8:16]\n", ex_what, name, name);
+            exit(1);
+        }
+        if (exn[n].sl.has && exn[n].sl.b - exn[n].sl.a > 8) {
+            fprintf(stderr, "Error: %s: '%s': more than 8 bytes; a value in calc is at most 8 bytes\n", ex_what, tok);
+            exit(1);
+        }
+        ex_p = q;
+        return n;
+    }
+    if (!c) ex_err("missing a value");
+    ex_err("expected a value: a variable, a number or '('");
+}
+
+/* the binary operator at ex_p (its length in *len), or -1 */
+static int ex_binop(int *len) {
+    static const struct { const char *s; int op; } O[] = {
+        {"||", XO_LOR}, {"&&", XO_LAND}, {"==", XO_EQ}, {"!=", XO_NE}, {"<=", XO_LE}, {">=", XO_GE},
+        {"<<", XO_SHL}, {">>", XO_SHR}, {"|", XO_BOR}, {"^", XO_XOR}, {"&", XO_BAND}, {"<", XO_LT},
+        {">", XO_GT}, {"+", XO_ADD}, {"-", XO_SUB}, {"*", XO_MUL}, {"/", XO_DIV}, {"%", XO_MOD},
+    };
+    ex_skip();
+    for (unsigned i = 0; i < sizeof(O) / sizeof(O[0]); i++) {
+        size_t l = strlen(O[i].s);
+        if (!strncmp(ex_p, O[i].s, l)) { *len = (int)l; return O[i].op; }
+    }
+    return -1;
+}
+static int xo_prec(int op) {
+    switch (op) {
+    case XO_LOR: return 1;
+    case XO_LAND: return 2;
+    case XO_BOR: return 3;
+    case XO_XOR: return 4;
+    case XO_BAND: return 5;
+    case XO_EQ: case XO_NE: return 6;
+    case XO_LT: case XO_LE: case XO_GT: case XO_GE: return 7;
+    case XO_SHL: case XO_SHR: return 8;
+    case XO_ADD: case XO_SUB: return 9;
+    default: return 10;                     /* * / % */
+    }
+}
+/* precedence climbing: operators of at least min_prec, left to right */
+static int ex_binary(int min_prec) {
+    int lhs = ex_primary();
+    for (;;) {
+        int len, op = ex_binop(&len);
+        if (op < 0 || xo_prec(op) < min_prec) return lhs;
+        ex_p += len;
+        int rhs = ex_binary(xo_prec(op) + 1);
+        lhs = ex_bin(op, lhs, rhs);
+    }
+}
+static int ex_parse(void) {
+    int c = ex_binary(1);
+    ex_skip();
+    if (*ex_p != '?') return c;
+    ex_p++;
+    int t = ex_parse();
+    ex_skip();
+    if (*ex_p != ':') ex_err("missing ':' of ?:");
+    ex_p++;
+    int e = ex_parse();
+    if (exn[c].kind == EX_NUM) return exn[c].v ? t : e;
+    int n = ex_new(EX_TERN);
+    exn[n].a = c; exn[n].b = t; exn[n].c = e;
+    return n;
+}
+
+/* The bits of the widest value that goes into the result, for the "does
+ * not fit" warning (as set val warns when the source is wider). + - * and
+ * << and unary - ~ wrap within their operands, as calc add/sub/mul/lsh
+ * do, so N = N + 1 does not warn; a wider variable in a narrower one does. */
+static int ex_bits(int n) {
+    const struct exnode *x = &exn[n];
+    if (x->kind == EX_NUM) { int b = 0; for (uint64_t v = x->v; v; v >>= 1) b++; return b ? b : 1; }
+    if (x->kind == EX_VAR) return 8 * (x->sl.has ? x->sl.b - x->sl.a : x->sl.width);
+    if (x->kind == EX_TERN) { int t = ex_bits(x->b), e = ex_bits(x->c); return t > e ? t : e; }
+    if (x->kind == EX_UN) return x->op == XO_LNOT ? 1 : ex_bits(x->a);
+    int a = ex_bits(x->a), b = ex_bits(x->b), r;
+    switch (x->op) {
+    case XO_ADD: case XO_SUB: case XO_MUL: case XO_BOR: case XO_XOR: r = a > b ? a : b; break;
+    case XO_DIV: r = a; break;
+    case XO_MOD: case XO_BAND: r = a < b ? a : b; break;
+    case XO_SHL: r = a; break;
+    case XO_SHR: r = exn[x->b].kind == EX_NUM ? a - (int)exn[x->b].v : a; if (r < 1) r = 1; break;
+    default: r = 1;                         /* comparisons, && and || */
+    }
+    return r > 64 ? 64 : r;
+}
+
+/* --- code generation --- */
+/* R1 first, so calc X = X + 3 is the same code as calc add X 3 */
+#define EX_POOL 5
+static const int ex_pool[EX_POOL] = { BPF_REG_1, BPF_REG_2, BPF_REG_3, BPF_REG_4, BPF_REG_0 };
+static int ex_busy[BPF_REG_5];              /* by register number */
+static int ex_spills;                       /* spill slots in use */
+
+/* a free register: there always is one (ex_gen_keep spills before) */
+static int ex_alloc(void) {
+    int i = 0;
+    while (ex_busy[ex_pool[i]]) i++;
+    ex_busy[ex_pool[i]] = 1;
+    return ex_pool[i];
+}
+static int ex_nfree(void) { int k = 0; for (int i = 0; i < EX_POOL; i++) k += !ex_busy[ex_pool[i]]; return k; }
+static void ex_free(int r) { ex_busy[r] = 0; }
+
+static int ex_imm_ok(uint64_t v) { return v <= 0x7fffffffULL || v >= 0xffffffff80000000ULL; }
+static int xo_commutes(int op) {
+    return op == XO_ADD || op == XO_MUL || op == XO_BAND || op == XO_XOR || op == XO_BOR ||
+           op == XO_EQ || op == XO_NE || op == XO_LAND || op == XO_LOR;
+}
+static int xo_alu(int op) {
+    switch (op) {
+    case XO_MUL: return BPF_MUL;
+    case XO_DIV: return BPF_DIV;
+    case XO_MOD: return BPF_MOD;
+    case XO_ADD: return BPF_ADD;
+    case XO_SUB: return BPF_SUB;
+    case XO_SHL: return BPF_LSH;
+    case XO_SHR: return BPF_RSH;
+    case XO_BAND: return BPF_AND;
+    case XO_XOR: return BPF_XOR;
+    case XO_BOR: return BPF_OR;
+    }
+    return -1;
+}
+static int xo_jmp(int op) {
+    switch (op) {
+    case XO_LT: return BPF_JLT;
+    case XO_LE: return BPF_JLE;
+    case XO_GT: return BPF_JGT;
+    case XO_GE: return BPF_JGE;
+    case XO_EQ: return BPF_JEQ;
+    default: return BPF_JNE;              /* XO_NE */
+    }
+}
+
+/* registers an expression needs, so the hungrier operand goes first */
+static int ex_need(int n) {
+    const struct exnode *x = &exn[n];
+    if (x->kind == EX_NUM || x->kind == EX_VAR) return 1;
+    if (x->kind == EX_UN) return ex_need(x->a);
+    if (x->kind == EX_TERN) {
+        int c = ex_need(x->a), t = ex_need(x->b), e = ex_need(x->c), m = c > t ? c : t;
+        return m > e ? m : e;
+    }
+    if (exn[x->b].kind == EX_NUM) return ex_need(x->a);
+    if (exn[x->a].kind == EX_NUM && xo_commutes(x->op)) return ex_need(x->b);
+    int a = ex_need(x->a), b = ex_need(x->b);
+    return a == b ? a + 1 : a > b ? a : b;
+}
+
+/* r = (r != 0) */
+static void ex_bool(int r) {
+    emit(((struct bpf_insn){.code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = r, .off = 1, .imm = 0}));
+    emit(BPF_MOV64_IMM(r, 1));
+}
+/* r = (r <jop> src) as 0 or 1; src is a register, or (src < 0) the immediate imm */
+static void ex_cmp(int jop, int r, int src, int32_t imm) {
+    if (src >= 0) emit(((struct bpf_insn){.code = BPF_JMP | jop | BPF_X, .dst_reg = r, .src_reg = src, .off = 2}));
+    else emit(((struct bpf_insn){.code = BPF_JMP | jop | BPF_K, .dst_reg = r, .off = 2, .imm = imm}));
+    emit(BPF_MOV64_IMM(r, 0));
+    emit(((struct bpf_insn){.code = BPF_JMP | BPF_JA, .off = 1}));
+    emit(BPF_MOV64_IMM(r, 1));
+}
+/* dst = dst <op> src (registers); src may be changed */
+static void ex_op_reg(int op, int dst, int src) {
+    if (xo_alu(op) >= 0) emit(BPF_ALU64_REG(xo_alu(op), dst, src));
+    else if (xo_is_cmp(op)) ex_cmp(xo_jmp(op), dst, src, 0);
+    else if (op == XO_LAND) { ex_bool(dst); ex_bool(src); emit(BPF_ALU64_REG(BPF_AND, dst, src)); }
+    else { emit(BPF_ALU64_REG(BPF_OR, dst, src)); ex_bool(dst); }     /* XO_LOR */
+}
+/* dst = dst <op> v */
+static void ex_op_const(int op, int dst, uint64_t v) {
+    if (op == XO_LAND || op == XO_LOR) {               /* a known side */
+        if (op == XO_LAND && !v) emit(BPF_MOV64_IMM(dst, 0));
+        else if (op == XO_LOR && v) emit(BPF_MOV64_IMM(dst, 1));
+        else ex_bool(dst);
+        return;
+    }
+    if (ex_imm_ok(v)) {
+        if (xo_alu(op) >= 0) emit(((struct bpf_insn){.code = BPF_ALU64 | xo_alu(op) | BPF_K, .dst_reg = dst, .imm = (int32_t)v}));
+        else ex_cmp(xo_jmp(op), dst, -1, (int32_t)v);
+        return;
+    }
+    emit_imm64(BPF_REG_5, v);
+    ex_op_reg(op, dst, BPF_REG_5);
+}
+/* a variable or slice into r (R5 scratch) */
+static void ex_load(int r, const struct vslice *sl) {
+    int a = sl->has ? sl->a : 0, b = sl->has ? sl->b : sl->width;
+    if (sl->size == 16) {
+        emit(BPF_MOV64_IMM(r, 0));
+        for (int i = a; i < b; i++) {
+            emit(BPF_ALU64_IMM(BPF_LSH, r, 8));
+            emit(BPF_LDX_MEM(BPF_B, BPF_REG_5, BPF_REG_10, sl->off + i));
+            emit(BPF_ALU64_REG(BPF_OR, r, BPF_REG_5));
+        }
+        return;
+    }
+    emit_ld_var(r, sl->off, sl->size);
+    if (!sl->has) return;
+    int sh = 8 * (sl->width - b);
+    if (sh) emit(BPF_ALU64_IMM(BPF_RSH, r, sh));
+    if (b - a < 8 && a > 0) ex_op_const(XO_BAND, r, (1ULL << (8 * (b - a))) - 1);
+}
+
+static int ex_gen(int n);
+/* generate n while *held is live; spill *held when no register is free.
+ * Returns n's register; *held is -1 when it was spilled to slot *slot. */
+static int ex_gen_keep(int n, int *held, int *slot) {
+    *slot = 0;
+    if (ex_nfree() > 0) return ex_gen(n);
+    *slot = stack_scratch(8 * (++ex_spills), ex_what);
+    emit(BPF_STX_MEM(BPF_DW, BPF_REG_10, *held, *slot));
+    ex_free(*held);
+    *held = -1;
+    int r = ex_gen(n);
+    ex_spills--;
+    return r;
+}
+
+static int ex_gen(int n) {
+    const struct exnode *x = &exn[n];
+    int r;
+    switch (x->kind) {
+    case EX_NUM:
+        r = ex_alloc();
+        emit_imm64(r, x->v);
+        return r;
+    case EX_VAR:
+        r = ex_alloc();
+        ex_load(r, &x->sl);
+        return r;
+    case EX_UN:
+        r = ex_gen(x->a);
+        if (x->op == XO_NEG) emit(((struct bpf_insn){.code = BPF_ALU64 | BPF_NEG, .dst_reg = r}));
+        else if (x->op == XO_NOT) emit(BPF_ALU64_IMM(BPF_XOR, r, -1));
+        else { ex_cmp(BPF_JEQ, r, -1, 0); }          /* ! */
+        return r;
+    case EX_TERN: {
+        int c = ex_gen(x->a);
+        ex_free(c);
+        int j1 = prog_idx;
+        emit(((struct bpf_insn){.code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = c, .imm = 0}));
+        int t = ex_gen(x->b);
+        ex_free(t);
+        int j2 = prog_idx;
+        emit(((struct bpf_insn){.code = BPF_JMP | BPF_JA}));
+        prog[j1].off = prog_idx - j1 - 1;
+        int e = ex_gen(x->c);
+        if (e != t) { emit(BPF_MOV64_REG(t, e)); ex_free(e); ex_busy[t] = 1; }
+        prog[j2].off = prog_idx - j2 - 1;
+        return t;
+    }
+    }
+    /* EX_BIN */
+    int op = x->op, an = x->a, bn = x->b;
+    if (exn[an].kind == EX_NUM && exn[bn].kind != EX_NUM && xo_commutes(op)) { int s = an; an = bn; bn = s; }
+    if (exn[bn].kind == EX_NUM) {
+        r = ex_gen(an);
+        ex_op_const(op, r, exn[bn].v);
+        return r;
+    }
+    int ra, rb, slot;
+    if (ex_need(an) >= ex_need(bn)) {
+        ra = ex_gen(an);
+        rb = ex_gen_keep(bn, &ra, &slot);
+        if (ra < 0) {                               /* a was spilled: a op b in R5 */
+            emit(BPF_LDX_MEM(BPF_DW, BPF_REG_5, BPF_REG_10, slot));
+            ex_op_reg(op, BPF_REG_5, rb);
+            emit(BPF_MOV64_REG(rb, BPF_REG_5));
+            return rb;
+        }
+    } else {
+        rb = ex_gen(bn);
+        ra = ex_gen_keep(an, &rb, &slot);
+        if (rb < 0) {                               /* b was spilled */
+            emit(BPF_LDX_MEM(BPF_DW, BPF_REG_5, BPF_REG_10, slot));
+            ex_op_reg(op, ra, BPF_REG_5);
+            return ra;
+        }
+    }
+    ex_op_reg(op, ra, rb);
+    ex_free(rb);
+    return ra;
+}
+
+/* "calc DEST = EXPR": cmd is the whole command, eq points at its '=' */
+static void compile_calc_expr(const char *cmd, const char *eq) {
+    const char *p = cmd + 4;
+    while (*p == ' ' || *p == '\t') p++;
+    const char *de = eq;
+    while (de > p && (de[-1] == ' ' || de[-1] == '\t')) de--;
+    char dest[128];
+    snprintf(dest, sizeof(dest), "%.*s", (int)(de - p), p);
+    snprintf(ex_what, sizeof(ex_what), "calc %s =%.200s", dest, eq + 1);
+    for (char *q = ex_what; *q; q++) if (*q == '\n' || *q == '\r' || *q == '\t') *q = ' ';
+
+    /* the destination: a variable or a slice of one */
+    const char *dn = dest[0] == '%' ? dest + 1 : dest;
+    char base[64];
+    snprintf(base, sizeof(base), "%.*s", (int)strcspn(dn, "["), dn);
+    if (!base[0]) { fprintf(stderr, "Error: %s: a variable before '='\n", ex_what); exit(1); }
+    if (!var_declared(base)) {
+        fprintf(stderr, "Error: %s: '%s' is not a declared variable; declare it first (decl %s 4, "
+                        "or 8 for a 64-bit result)\n", ex_what, base, base);
+        exit(1);
+    }
+    struct vslice d;
+    slice_ctx = ex_what;
+    parse_vslice(dn, &d);
+    slice_ctx = "set val";
+    if (!d.has && d.size == 16) {
+        fprintf(stderr, "Error: %s: %s is 16 bytes (an IPv6 address): write into a slice of at most "
+                        "8 bytes, such as %s[8:16]\n", ex_what, base, base);
+        exit(1);
+    }
+    int da = d.has ? d.a : 0, db = d.has ? d.b : d.width, dlen = db - da;
+    if (dlen > 8) { fprintf(stderr, "Error: %s: '%s': more than 8 bytes; calc writes at most 8\n", ex_what, dest); exit(1); }
+
+    /* the expression */
+    exn_count = 0;
+    ex_p = eq + 1;
+    ex_skip();
+    if (*ex_p == '=') ex_err("one '=' assigns; == compares");
+    int root = ex_parse();
+    ex_skip();
+    if (*ex_p == '=') ex_err("only one '=' (== compares)");
+    if (*ex_p == ')') ex_err("a ')' without its '('");
+    if (*ex_p) ex_err("expected an operator");
+
+    if (exn[root].kind == EX_NUM) {
+        uint64_t v = exn[root].v;
+        int bits = 8 * dlen;
+        if (bits < 64 && v >> bits && !((int64_t)v < 0 && (int64_t)v >= -((int64_t)1 << (bits - 1)))) {
+            fprintf(stderr, "Error: %s: the result %llu does not fit in %s (%d byte%s)\n", ex_what,
+                    (unsigned long long)v, dest, dlen, dlen == 1 ? "" : "s");
+            exit(1);
+        }
+    } else if (ex_bits(root) > 8 * dlen && strncmp(base, "__", 2)) {
+        char msg[1100];
+        snprintf(msg, sizeof(msg), "%s: the result can be up to %d bits and %s holds %d, so only the low "
+                 "%d are kept; mask it (& 0x...) or declare %s larger", ex_what, ex_bits(root), dest,
+                 8 * dlen, 8 * dlen, base);
+        warn_cmd(msg);
+    }
+
+    memset(ex_busy, 0, sizeof(ex_busy));
+    ex_spills = 0;
+    int r = ex_gen(root);
+
+    if (!d.has && d.width == d.size) emit_st_var(r, d.off, d.size);
+    else if (!d.has) {                              /* a MAC in its 8-byte slot: 48 bits */
+        ex_op_const(XO_BAND, r, 0xffffffffffffULL);
+        emit_st_var(r, d.off, d.size);
+    } else {
+        if (r != BPF_REG_1) emit(BPF_MOV64_REG(BPF_REG_1, r));
+        if (dlen < 8) ex_op_const(XO_BAND, BPF_REG_1, (1ULL << (8 * dlen)) - 1);
+        emit_write_slice(&d, da, db);
+    }
+    /* the variable no longer holds what get stored (calc bswap warning) */
+    for (int i = 0; i < num_vars; i++)
+        if (!vars[i].free && !strcmp(vars[i].name, base)) vars[i].from[0] = 0;
+}
+
 static int slice_operand(const char *v) { return v[0] == '%' && strchr(v, '[') != NULL; }
 
 /* a slice (at most 8 bytes) or a whole variable (not 16 bytes) into R1 */
@@ -7874,6 +8432,7 @@ void help(const char *arg0) {
 	"  l2tp"				,"match IPv4 packets with IP proto of 115",
 	"end-match"				,"end current match condition",
 	"calc <op> <VAR> <INT|0x00|%VAR>"	,"perform math calculation on variable VAR and value provided or value stored in specified variable",
+	"calc <VAR> = <expression>"		,"VAR = an expression of variables, slices, numbers, MACs and IPv4 addresses with C operators and precedence: ( ) - ~ ! * / % + - << >> < <= > >= == != & ^ | && || ?: (unsigned 64-bit, cut to VAR's size)",
 	"  add"					,"add specified value to VAR",
 	"  sub"					,"subtract specified value from VAR",
 	"  mul"					,"multiply specified value with VAR",
@@ -10756,6 +11315,18 @@ static int process_cmd_1(char *cmd, const char *dir) {
 	}
 	if (cmd[0] == '#' || strlen(cmd)==0)
 		return 0;
+	/* calc DEST = EXPRESSION: its own parser (spaces are optional) */
+	if (!strncmp(cmd, "calc", 4) && (cmd[4] == ' ' || cmd[4] == '\t')) {
+		const char *q = cmd + 4;
+		while (*q == ' ' || *q == '\t') q++;
+		while (*q && *q != ' ' && *q != '\t' && *q != '=') q++;
+		while (*q == ' ' || *q == '\t') q++;
+		if (*q == '=') {
+			cur_op = "calc";
+			compile_calc_expr(cmd, q);
+			return 0;
+		}
+	}
         char *w = strtok_r(cmd, " ", &save_w);
         while (w && t < 32) { 
 		tok[t++] = w; 

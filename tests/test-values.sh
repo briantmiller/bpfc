@@ -6,7 +6,8 @@
 #
 # Covers byte order and variable sizes (get/set/match with variables wider
 # than the field), MAC variables as 48-bit numbers, MAC literals, constants of
-# 32 bits and more in comparisons, match <port|mac> %VAR and set val slices.
+# 32 bits and more in comparisons, match <port|mac> %VAR, set val slices and
+# calc expressions.
 
 cd "$(dirname "$0")/.." || exit 1
 source tests/lib.sh
@@ -178,5 +179,44 @@ val VAL-op-ip6-two-step   'const HI 0x20010db800000000; const LO 1; get ip6-src 
 val VAL-op-ne             'get ip-src A; if A != 0x0a010203; set map VAL 0 1; end-if' $TCP4 0 none
 val VAL-op-lt-gt          'get tcp-dst P; if P > 0x3343; if P < 0x3345; set map VAL 0 1; end-if; end-if' $TCP4 0 1
 val VAL-op-le-ge          'get tcp-dst P; if P >= 0x3344; if P <= 0x3344; set map VAL 0 1; end-if; end-if' $TCP4 0 1
+
+echo "calc <VAR> = <expression>"
+V2='decl A 8; decl B 8; decl C 8; decl X 8'
+val VAL-calc-example      'decl X 4; decl Y 4; set val X 7; set val Y 5; calc X = 10 * (X + Y)/2; set map VAL 0 %X' $TCP4 0 60
+val VAL-calc-prec-mul     "$V2; set val A 2; set val B 3; set val C 4; calc X = A + B * C; set map VAL 0 %X" $TCP4 0 14
+val VAL-calc-parens       "$V2; set val A 2; set val B 3; set val C 4; calc X = (A + B) * C; set map VAL 0 %X" $TCP4 0 20
+val VAL-calc-prec-shift   "$V2; set val A 2; set val B 3; set val C 4; calc X = A + B << C; set map VAL 0 %X" $TCP4 0 80
+val VAL-calc-prec-bits    "$V2; set val A 6; set val B 3; set val C 8; calc X = B & C ^ A | 1; set map VAL 0 %X" $TCP4 0 7
+val VAL-calc-left-assoc   "$V2; set val A 20; set val B 3; set val C 4; calc X = A - B - C; set map VAL 0 %X" $TCP4 0 13
+val VAL-calc-left-div     "$V2; set val A 5; set val B 2; calc X = 100 / A / B; set map VAL 0 %X" $TCP4 0 10
+val VAL-calc-const-left   "$V2; set val A 5; calc X = 17 % A; set map VAL 0 %X" $TCP4 0 2
+val VAL-calc-mod-sigil    "$V2; set val A 17; set val B 5; calc X = %A%%B; set map VAL 0 %X" $TCP4 0 2
+val VAL-calc-no-spaces    "$V2; set val A 2; set val B 3; calc X=(A+B)*2; set map VAL 0 %X" $TCP4 0 10
+val VAL-calc-not-1byte    'decl A 1; decl X 1; set val A 0x0f; calc X = ~A; set map VAL 0 %X' $TCP4 0 0xf0
+val VAL-calc-neg-2byte    'decl A 2; decl X 2; set val A 1; calc X = -A; set map VAL 0 %X' $TCP4 0 0xffff
+val VAL-calc-unsigned-div "$V2; set val A -1; calc X = A / 2; set map VAL 0 %X" $TCP4 0 0x7fffffffffffffff
+val VAL-calc-logical-rsh  "$V2; set val A -1; calc X = A >> 60; set map VAL 0 %X" $TCP4 0 15
+val VAL-calc-div-zero-var "$V2; set val A 7; set val B 0; calc X = A / B; set map VAL 0 %X" $TCP4 0 0
+val VAL-calc-mod-zero-var "$V2; set val A 7; set val B 0; calc X = A % B; set map VAL 0 %X" $TCP4 0 7
+val VAL-calc-shift-var    "$V2; set val A 1; set val B 40; calc X = A << B; set map VAL 0 %X" $TCP4 0 0x10000000000
+val VAL-calc-compare      "$V2; set val A 7; set val B 5; calc X = (A > B) + (A == 7) * 2 + (A != B && B < 10) * 4 + (A <= B) * 8; set map VAL 0 %X" $TCP4 0 7
+val VAL-calc-logical-not  "$V2; set val A 0; set val B 3; calc X = !A + !B + (A || B) * 2; set map VAL 0 %X" $TCP4 0 3
+val VAL-calc-ternary      "$V2; set val A 3; set val B 10; calc X = A > B ? A - B : B - A; set map VAL 0 %X" $TCP4 0 7
+val VAL-calc-ternary-nest "$V2; set val A 3; calc X = A == 1 ? 10 : A == 3 ? 30 : 99; set map VAL 0 %X" $TCP4 0 30
+val VAL-calc-wide-const   "$V2; set val A 1; calc X = A + 0x123456789; set map VAL 0 %X" $TCP4 0 0x12345678a
+val VAL-calc-const        "const K 3; $V2; set val A 2; calc X = A * \$K + \$((1 << 4)); set map VAL 0 %X" $TCP4 0 22
+val VAL-calc-field        'get ip-len L; decl X 4; calc X = (L - 20) * 8; set map VAL 0 %X' $TCP4 0 224
+val VAL-calc-slices       'get ip-src S; decl X 4; calc X = S[0] * 256 + %S[3]; set map VAL 0 %X' $TCP4 0 2563
+val VAL-calc-ip6-slices   'get ip6-src S; decl X 4; calc X = S[14:16] + S[0:2]; set map VAL 0 %X' $IP6 0 0x2002
+val VAL-calc-dest-slice   'decl X 4; set val X 0x11223344; calc X[1:3] = X[0] * 0x101; set map VAL 0 %X' $TCP4 0 0x11111144
+val VAL-calc-mac-literal  'get src-mac M; decl X 8; calc X = M ^ 02:66:77:88:99:00; set map VAL 0 %X' $TCP4 0 0xaa
+val VAL-calc-mac-48-bits  'get src-mac M; calc M = M + 0xffffff000000; set map VAL 0 %M' $TCP4 0 0x266768899aa
+val VAL-calc-ip-literal   'get ip-src S; decl X 4; calc X = S - 10.1.2.0; set map VAL 0 %X' $TCP4 0 3
+val VAL-calc-logic-const  "$V2; set val A 3; calc X = (A && 0) + (A || 1) * 2 + (A && 5) * 4 + (A || 0) * 8; set map VAL 0 %X" $TCP4 0 14
+val VAL-calc-const-minus  "$V2; set val A 3; calc X = 10 - A; set map VAL 0 %X" $TCP4 0 7
+val VAL-calc-ternary-regs "decl A 8; decl B 8; decl C 8; decl D 8; decl X 8; set val B 2; set val C 3; set val D 4; calc X = A ? 5 : B + C * D; set map VAL 0 %X" $TCP4 0 14
+# deep enough to need more than five registers: spills both ways
+DEEP='((((-((A % (E && 0))) / (((C * C) << 3) % ((C == E) | (A | 0)))) * ((((C >> B) | (3 << E)) < ((2 * D) / (D | E))) % (((E == 2147483648) + (D / A)) - (((A) ? (C) : (B)) - (C * 2))))) / ((-(((2 * D) * (D / C))) + (B - ~((A * C)))) == ((2 & (-(C) - (2 | C))) * ((((C && 1)) ? ((D + D)) : ((A - B))) - ((C && 2147483648) - (A - A)))))) - ((((((3 ^ E) < ((D) ? (3) : (C))) - ((C && A) << 3)) ^ (((~(E)) ? ((C * A)) : ((B && B))) | ((D & 2) & !(E)))) >> 3) - ((((((E >> A)) ? ((A == E)) : ((1 * E))) < ((D | B) - A)) && (((D * D) & (A + D)) * (((2) ? (68719476735) : (2147483648)) + (A | E)))) + ((((D + 68719476735) - (0 && D)) + ((68719476735 + E) && (B / A))) & (((0 && A) == (C >> 3)) >> 3)))))'
+val VAL-calc-spill        "decl A 8; decl B 8; decl C 8; decl D 8; decl E 8; decl X 8; set val A 7; set val B 5; set val C 0x123456789; set val D 100; calc X = $DEEP; set map VAL 0 %X" $TCP4 0 0xe0000000fedcba98
 
 tests_exit

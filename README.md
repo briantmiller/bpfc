@@ -174,7 +174,7 @@ end-match;
 | Other | `mpls-label`, `gre-key`, the ARP fields, raw `bytes <offset> <length>` |
 | Packet metadata | `len`, `skb-mark`, `skb-priority`, `time`, `random`, `cpu` |
 
-**Variables.** `decl NAME <bytes>` declares one, `get` fills it, and `%NAME` reads it (`set ip-dst %ORIG`). `calc add|sub|mul|div|and|or|xor|lsh|rsh <VAR> <value>` does arithmetic, and `if VAR gt 10` compares.
+**Variables.** `decl NAME <bytes>` declares one, `get` fills it, and `%NAME` reads it (`set ip-dst %ORIG`). `calc add|sub|mul|div|and|or|xor|lsh|rsh <VAR> <value>` does one operation, `calc X = 10 * (X + Y) / 2` works out a whole formula with C's operators and precedence, and `if VAR gt 10` compares.
 
 **Maps** keep state between packets and are shared with user space. They're pinned under `-m <dir>` by name:
 
@@ -672,15 +672,10 @@ fib-lookup 10.0.0.6;
 match val %FIB_RESULT eq 0;
   add-head-bytes 22;                  # room for a new Ethernet header (14) and two labels (8)
   # Next-hop label 20: label, traffic class 0, bottom of stack 0, TTL 225
-  set val MPLS1 20;
-  calc lsh MPLS1 3; calc or MPLS1 0;  # traffic class
-  calc lsh MPLS1 1; calc or MPLS1 0;  # bottom of stack: not the last label
-  calc lsh MPLS1 8; calc or MPLS1 225;
+  # (label << 12) | (traffic class << 9) | (bottom of stack << 8) | TTL
+  calc MPLS1 = (20 << 12) | (0 << 9) | (0 << 8) | 225;
   # Pseudowire label 16: bottom of stack 1
-  set val MPLS2 16;
-  calc lsh MPLS2 3; calc or MPLS2 0;
-  calc lsh MPLS2 1; calc or MPLS2 1;
-  calc lsh MPLS2 8; calc or MPLS2 225;
+  calc MPLS2 = (16 << 12) | (0 << 9) | (1 << 8) | 225;
   set bytes 14 4 %MPLS1;
   set bytes 18 4 %MPLS2;
   set eth-proto 0x8847;

@@ -40,7 +40,7 @@ A `match` (or `if`) opens a block, and `end-match` (or `end-if`) closes it. Comm
 * `set val <VAR> <%VAR | int | MAC>` - Set a variable to a number, a MAC (`set val GW 02:00:00:00:00:01`, as a number like `get src-mac` stores it) or another variable's value. Either side can be a byte slice: `set val B %A[1:3]`, `set val A[0:2] 0xffff` ([Parts of a variable](#parts-of-a-variable)). The value must fit: `decl B 1; set val B 300` is an error. Copying a wider variable into a narrower one (`set val B %W` with W 4 bytes) keeps the low bytes and warns; `set val B %W[-1:]` says it is meant and does not warn. A negative number is stored as its two's complement and fits when it is within the signed range (`-128` in 1 byte).
 * `free <VAR>` - Free `VAR` from the stack, making space available for later variables. Freeing a name that is not declared (or already freed) is an error.
 
-**Numbers.** Wherever a command takes a number (`set val`, `calc`, `if`, `match val`) it is decimal, `0x` hex (a leading `0` is octal), optionally negative, or a MAC. Anything else is an error that says so: `abc`, `12abc` and `10.1.2.3` used to read as 0, 12 and 10. Write an IPv4 address in hex there (10.1.2.3 = `0x0a010203`); the fields themselves (`match ip-src 10.1.2.3`) take addresses.
+**Numbers.** Wherever a command takes a number (`set val`, `calc`, `if`, `match val`) it is decimal, `0x` hex (a leading `0` is octal), optionally negative, or a MAC. Anything else is an error that says so: `abc`, `12abc` and `10.1.2.3` used to read as 0, 12 and 10. Write an IPv4 address in hex there (10.1.2.3 = `0x0a010203`); the fields themselves (`match ip-src 10.1.2.3`) and [calc expressions](#expressions-calc-var--expression) take addresses.
 
 ### Variables and byte order
 A variable holds a **number**, in host byte order: 443, 0x0800, 10.0.0.1 as 0x0a000001. Packets carry numbers in network byte order (high byte first). bpfc converts at the packet, in both directions, so you can rely on every variable being a plain number and never convert it yourself.
@@ -69,7 +69,7 @@ And how the packet gets it back:
 
 **MACs are numbers too.** `get src-mac`/`dst-mac`/`arp-sha`/`arp-tha`, `%FIB_SMAC` and `%FIB_DMAC` hold the MAC as a 48-bit number, the first byte highest: 02:66:77:88:99:aa is 0x0266778899aa, the same as `pack K src-mac` and as `get bytes 6 8 X; calc rsh X 16`. `set`, `match` and `push-eth` take such a variable, `set val` and `if` take MAC literals, and `calc rsh M 40; calc and M 1` is the group (multicast) bit. A variable `get` creates for a MAC is 6 bytes wide for slices (`%M[0:3]` is the OUI); one declared `decl M 8` keeps its 8. (Before this, a MAC variable held the 6 packet bytes, which read as a byte-reversed number: 0xaa9988776602.)
 
-**The exception holds bytes, not a number:** a **16-byte variable** holds an IPv6 address as its 16 packet bytes, for `get`/`set`/`match` of `ip6-src`/`ip6-dst` (a smaller variable is a compile error there). Don't use it with `calc` or comparisons; take [slices](#parts-of-a-variable) of it with `set val` (`%S[0:8]` is the /64 prefix as a number).
+**The exception holds bytes, not a number:** a **16-byte variable** holds an IPv6 address as its 16 packet bytes, for `get`/`set`/`match` of `ip6-src`/`ip6-dst` (a smaller variable is a compile error there). Don't use it whole with `calc` or comparisons; take [slices](#parts-of-a-variable) of it (`%S[0:8]` is the /64 prefix as a number) with `set val`, `if` or in a `calc` expression.
 
 ### Parts of a variable
 `set val` reads and writes byte slices: `%VAR[a:b]` is bytes `a` to `b-1` of `VAR`, counted from the highest byte of its declared size (the first byte on the wire), like Python. `[i]` is one byte, a missing bound is the start or the end, and negative indexes count from the end (`-1` the last byte). Every index is checked when compiling.
@@ -244,6 +244,102 @@ Performs mathematically-safe eBPF operations on standard 32/64-bit variables.
 * A constant divisor or modulus of 0, or a shift by 64 or more (or a negative one), is an error when compiling (the kernel would refuse the program). At run time a variable that is 0 behaves as the kernel defines: `div` by it gives 0, `mod` by it leaves the value unchanged.
 * `calc not <VAR>` - Unary bitwise inversion.
 * `calc bswap <VAR> [bits]` - Reverses the byte order (16, 32 or 64 bits; by default the variable's size). Packet fields never need it ([Variables and byte order](#variables-and-byte-order)); it is for data that really is byte-reversed. `calc hton` and `calc ntoh` were removed.
+
+### Expressions: `calc <VAR> = <expression>`
+For anything more than one operation, write the formula. It is worked out at run time, on the values the variables hold when the packet arrives:
+
+```
+calc X = 10 * (X + Y) / 2;
+calc HLEN = (VER_IHL & 0x0f) * 4;
+calc PAYLOAD = IPLEN - HLEN - TCPHLEN;
+```
+
+**Operators**, highest precedence first. These are C's operators and C's order, so `A + B * C` is `A + (B * C)` and `A - B - C` is `(A - B) - C`; use parentheses whenever you are not sure.
+
+| Precedence | Operators | Meaning |
+|---|---|---|
+| 1 | `( )` | grouping |
+| 2 | `-X` `~X` `!X` `+X` | negate, invert the bits, logical not (1 if X is 0, else 0) |
+| 3 | `*` `/` `%` | multiply, divide, remainder |
+| 4 | `+` `-` | add, subtract |
+| 5 | `<<` `>>` | shift left, shift right |
+| 6 | `<` `<=` `>` `>=` | compare: 1 if true, 0 if false |
+| 7 | `==` `!=` | equal, not equal: 1 or 0 |
+| 8 | `&` | bitwise AND |
+| 9 | `^` | bitwise XOR |
+| 10 | `\|` | bitwise OR |
+| 11 | `&&` | logical AND: 1 if both are not 0 |
+| 12 | `\|\|` | logical OR: 1 if either is not 0 |
+| 13 | `C ? A : B` | A if C is not 0, else B |
+
+Watch the C traps: `<<` is weaker than `+` (`A + B << 2` is `(A + B) << 2`), and `&` is weaker than `==` (`A & 3 == 1` is `A & (3 == 1)`; write `(A & 3) == 1`).
+
+**Operands:**
+* variables, written `X` or `%X` (both mean the same here);
+* [slices](#parts-of-a-variable) of them, `%S[0]` or `S[1:3]`, at most 8 bytes; a 16-byte (IPv6) variable only as a slice, such as `S6[8:16]`;
+* numbers: decimal or `0x` hex (a leading `0` is octal);
+* MACs, `02:11:22:33:44:55` (the 48-bit number), and IPv4 addresses, `10.1.2.3` (the number 0x0a010203);
+* preprocessor constants, `$MTU` and `$(...)`. They become numbers before compiling.
+
+`%` is the remainder when it stands between two values, and the start of a variable name when a value is expected: `%X%%Y` is X remainder Y. Spaces are optional.
+
+**The destination** is a declared variable, or a slice of one: `calc X[0:2] = Y + 1` writes the two high bytes of X and keeps the other two. A 16-byte variable can only take a slice of at most 8 bytes.
+
+**Numbers are unsigned and 64-bit**, as in `calc <op>`. The result is stored at the destination's size, so it wraps like a C integer (`decl B 1; set val B 255; calc B = B + 1` holds 0). There are no negative numbers: `-1` is the largest value, `A - B` with B larger wraps around, and `/` and `>>` treat every value as positive (`>>` shifts in zeros).
+
+**Division** follows `calc div` and `calc mod`. Dividing by a constant 0, or shifting by a constant of 64 or more, is a compile error. That includes a constant that only becomes 0 after folding, like `X / (2 - 2)`. At run time, a variable divisor that is 0 gives what the kernel defines: `X / 0` is 0 and `X % 0` is X. A shift by a variable uses its low 6 bits.
+
+**Fits.** A whole-constant expression that does not fit the destination is an error, as in `set val`. A non-constant one gives a warning when a value wider than the destination goes into it: `decl X 1; decl Y 4; calc X = Y * 3` warns that only the low 8 bits are kept. Mask it (`calc X = (Y * 3) & 0xff`) or declare X larger. Arithmetic on values that already fit does not warn (`calc N = N + 1`): like `calc add`, it wraps at the destination's size.
+
+**Cost.** Constant parts are worked out when compiling (`$(1 << 4) + 2 * 3` is one number), and a constant operand goes straight into the instruction. Comparisons and `?:` take a few jumps each. A formula is never slower than the same steps written as `calc <op>` lines. `calc X = X + 3` compiles to exactly the code of `calc add X 3`.
+
+#### The long way and the short way
+An MPLS label stack entry is label (20 bits), traffic class (3), bottom of stack (1) and TTL (8). Step by step:
+
+```
+set val MPLS1 20;
+calc lsh MPLS1 3; calc or MPLS1 0;     # traffic class
+calc lsh MPLS1 1; calc or MPLS1 1;     # bottom of stack
+calc lsh MPLS1 8; calc or MPLS1 64;    # TTL
+```
+
+As one formula:
+
+```
+calc MPLS1 = (20 << 12) | (0 << 9) | (1 << 8) | 64;
+```
+
+With variables instead of numbers it is just as short: `calc MPLS1 = (LABEL << 12) | (TC << 9) | (BOS << 8) | TTL`.
+
+More examples:
+
+```
+# the DSCP and ECN bits back into one TOS byte
+calc TOS = (DSCP << 2) | (ECN & 3);
+
+# TCP payload bytes: IP total length minus the IP and TCP headers
+get ip-len IPLEN; get bytes 14 1 VI; get tcp-hlen TH;
+calc PAYLOAD = IPLEN - (VI & 0x0f) * 4 - TH;
+
+# the smaller of two values (a clamp)
+calc RATE = RATE > $MAX ? $MAX : RATE;
+
+# rate in kbit/s from bytes and nanoseconds, guarding against 0
+calc KBPS = DT == 0 ? 0 : BYTES * 8 * 1000000 / DT;
+
+# the subnet of an address (a /24) and a host's place in it
+get ip-src SRC;
+calc NET = SRC & 0xffffff00;
+calc HOST = SRC - 10.1.2.0;
+
+# 1 when the destination MAC is multicast
+get dst-mac M;
+calc MC = (M >> 40) & 1;
+
+# count a packet in one of 4 buckets by size: 0-127, 128-511, 512-1023, 1024+
+get len L;
+calc BUCKET = L < 128 ? 0 : L < 512 ? 1 : L < 1024 ? 2 : 3;
+```
 
 ## eBPF Maps (State Tracking)
 Allows persistent data storage across packets and network interfaces.

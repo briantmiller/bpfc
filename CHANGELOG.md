@@ -97,6 +97,12 @@ any that fail or warn. A program that no longer compiles keeps running its
   `if`, `match val` and `match <field> %VAR`. Negative indexes count from the
   end, and every index is checked when compiling.
 - The comparison operators `==`, `!=`, `<`, `>`, `<=` and `>=`.
+- `calc <VAR> = <expression>`: arithmetic at run time with C's operators
+  and precedence, parentheses, bitwise and logical operators, comparisons and
+  `?:` (`calc X = 10 * (X + Y) / 2`). Operands are variables, slices, numbers,
+  MACs and IPv4 addresses, and the destination can be a slice. Constant parts
+  are folded when compiling, and `calc X = X + 3` is the same code as
+  `calc add X 3`.
 - MAC literals, and MAC variables as numbers.
 - Compile errors name the file and line, inside includes and macros too.
 - A program bpfc compiles with warnings is installed, with the first
@@ -192,6 +198,10 @@ any that fail or warn. A program that no longer compiles keeps running its
 - New `fields` suite: every packet and skb field checked by what programs
   compute, about 1,200 checks.
 - New `values` suite.
+- `calc` expressions: 34 `values` checks (precedence, unsigned division and
+  shifts, division by a variable 0, slices, MAC and IPv4 operands, register
+  spills) and 45 `compile` checks (errors, warnings and code identical to
+  `calc <op>`).
 - Fixed tests that failed at random:
   - flow-examples rate bursts;
   - `match icmp6` in `keys` on hosts with IPv6;
