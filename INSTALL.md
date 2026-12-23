@@ -105,7 +105,10 @@ What goes where (with the defaults):
 | `/usr/lib/sysusers.d/bpfc.conf` | the `bpfc` group (REST socket access) |
 | `/usr/lib/sysusers.d/bpfc-flowmon.conf` | the `bpfc-view` group (reads flowmon's snapshots; bpfc-flowmon) |
 | `/usr/share/man/man8/`, `man5/` | `bpfc(8)`, `bpfcd(8)`, `bpfcctl(8)`, `bpfc.conf(5)` |
+| `/usr/share/vim/vimfiles/plugin/bpfc.vim` | Vim support for `.bpfc` files; `/usr/share/nvim/site/plugin/bpfc.vim` links to it for Neovim |
 | `/usr/share/doc/bpfc/` | README, guides and `examples/` (`xdp`, `tc`, `flow`, `acl`, `interfaces.d`) |
+
+With a `PREFIX` other than `/usr`, Vim may not look in `$(PREFIX)/share/vim/vimfiles`: copy `dist/vim/bpfc.vim` to `~/.vim/plugin/` instead.
 
 `make install-programs` installs whatever `programs/` holds, one subfolder per program. Nothing has to be listed in the Makefile or the spec when a program is added. The exception is a program with a package of its own, listed in the Makefile's `SEPARATE_PROGRAMS` (flowmon, in `bpfc-flowmon`): `make install-<name>` installs it with the same rules, its documents straight in `/usr/share/doc/bpfc-<name>/`.
 
@@ -134,7 +137,7 @@ make rpm RELEASE=8                            # another release number
 
 | Package | Contents | Requires |
 | :--- | :--- | :--- |
-| `bpfc` | bpfc, bpfcd, bpfcctl, the ACL frontend, the systemd units, man pages, docs and examples | |
+| `bpfc` | bpfc, bpfcd, bpfcctl, the ACL frontend, the systemd units, man pages, docs and examples, Vim support | |
 | `bpfc-container` | `bpfcd-entrypoint`, to run bpfcd as a container's PID 1 without systemd | `bpfc` of the same build |
 | `bpfc-programs` | the included programs: dataplane, ECMP, linkcap, dedup, portscan-guard, with their status tools, profiles, include files, design notes and examples; recommends `bpfc-flowmon` | `bpfc` of the same build, `bash`, `gawk`, coreutils |
 | `bpfc-flowmon` | flow monitoring, architecture-specific: flowmon and flowmon-dns in `/usr/share/bpfc/flowmon/`, `encap.bpfc`, `bpfc-flowmon-setup`, `bpfc-flows`, and `bpfc-flows-snapshot.service` (and `@<netns>`) with the `bpfc-view` group, for users who aren't root | `bpfc` of the same build, `bash`, coreutils |
@@ -184,7 +187,7 @@ On Alpine itself, `make apk` runs `abuild`. That needs `apk add alpine-sdk linux
 
 | Package | Contents |
 | :--- | :--- |
-| `bpfc` | bpfc, bpfcd, bpfcctl, the ACL frontend, `/etc/bpfc` |
+| `bpfc` | bpfc, bpfcd, bpfcctl, the ACL frontend, `/etc/bpfc`, Vim support |
 | `bpfc-openrc` | the OpenRC service, `/etc/init.d/bpfcd` and `/etc/conf.d/bpfcd` (installed automatically with OpenRC) |
 | `bpfc-doc` | man pages, guides and examples (installed automatically with `docs`) |
 | `bpfc-container` | `bpfcd-entrypoint`, to run bpfcd as a container's PID 1 |
@@ -222,7 +225,7 @@ The binaries go in `/usr/bin`, since `/usr/sbin` is a symlink to it on Arch (the
 ```bash
 echo "src-link bpfc /path/to/bpfc/dist/openwrt" >> feeds.conf     # in the OpenWrt tree or SDK
 ./scripts/feeds update bpfc && ./scripts/feeds install -a -p bpfc
-make menuconfig                                                    # Network -> bpfc, bpfc-programs, bpfc-flowmon
+make menuconfig                                                    # Network -> bpfc, bpfc-programs, bpfc-flowmon, bpfc-vim
 make package/bpfc/compile V=s                                      # packages in bin/packages/<arch>/bpfc/
 ```
 
@@ -233,6 +236,7 @@ make package/bpfc/compile V=s                                      # packages in
 | `bpfc` | bpfc, bpfcd, bpfcctl, the ACL frontend, `/etc/bpfc`, a procd service `/etc/init.d/bpfcd`; depends on `kmod-sched-core` (clsact) and `kmod-sched-bpf` (cls_bpf) |
 | `bpfc-programs` | the included programs; depends on bash and gawk, which are large for a small router |
 | `bpfc-flowmon` | flow monitoring; `bpfc-flows` depends on bash (`bpfc-flowmon-setup` runs with the router's own shell); no snapshot service or `bpfc-view` group, as root is usually the only user |
+| `bpfc-vim` | Vim support for `.bpfc` files (architecture `all`); needs a vim built with `+eval`, such as `vim-fuller` |
 
 There's no `bpfc-container` package for OpenWrt.
 

@@ -1250,6 +1250,7 @@ sudo ./test.sh nat xdp    # only these
 | [doc/language.md](doc/language.md) | The complete language reference |
 | [doc/flow-tracking.md](doc/flow-tracking.md) | Flow keys (`hash`, `pack`) for network engineers: NAT, load sharing, CoPP, policers, accounting, sampling |
 | [doc/firewall.md](doc/firewall.md) | The Cisco IOS access-list frontend |
+| [dist/vim/bpfc.vim](dist/vim/bpfc.vim) | Vim and Neovim support for `.bpfc` files (coloring, indenting, checking): its settings and commands are at the top |
 | [dist/container/README.md](dist/container/README.md) | Running bpfcd in a container |
 | `programs/*/DESIGN.md`, [programs/dedup/README.md](programs/dedup/README.md) | The included programs |
 | `bpfc(8)`, `bpfcd(8)`, `bpfcctl(8)`, `bpfc.conf(5)` | Man pages |

@@ -171,6 +171,39 @@ check "the Alpine and Arch hooks are wired in" eval \
 check "REST program directories /var/lib/bpfc/interfaces.d and netns" eval \
 	'test -d "$R/var/lib/bpfc/interfaces.d" && test -d "$R/var/lib/bpfc/netns"'
 check "sysusers.d declares the bpfc group" grep -q '^g bpfc' "$R/usr/lib/sysusers.d/bpfc.conf"
+V=usr/share/vim/vimfiles/plugin/bpfc.vim
+check "Vim support installed; Neovim's is a relative link to it" eval \
+	'cmp -s dist/vim/bpfc.vim "$R/$V" && [ "$(readlink "$R/usr/share/nvim/site/plugin/bpfc.vim")" = ../../../vim/vimfiles/plugin/bpfc.vim ] && cmp -s "$R/$V" "$R/usr/share/nvim/site/plugin/bpfc.vim"'
+check "Vim support in every package format (OpenWrt: bpfc-vim)" eval \
+	'grep -q "^install-core:.* install-vim" Makefile && grep -q "vimfiles/plugin/bpfc.vim" dist/bpfc.spec.in &&
+	 grep -q "install-core" debian/rules && grep -q "install-core" dist/alpine/APKBUILD.in && grep -q "install-core" dist/arch/PKGBUILD.in &&
+	 sed -n "/^define Package\/bpfc-vim\/install/,/^endef/p" dist/openwrt/bpfc/Makefile | grep -q install-vim && grep -q "BuildPackage,bpfc-vim" dist/openwrt/bpfc/Makefile'
+# Every included .bpfc file must come up without errors or unknown fields: a
+# new command or field needs an entry in the tables at the top of bpfc.vim.
+if command -v vim >/dev/null && vim --version | grep -q '+eval' && [ "$(vim -es -u NONE -c 'verbose echo v:version' -c 'qa!' 2>&1 </dev/null | tr -dc 0-9)" -ge 802 ]; then
+	cat > "$T/check.vim" <<-'EOF'
+		set nomore
+		filetype plugin indent on
+		syntax on
+		let out = []
+		for f in readfile($BPFC_VIM_LIST)
+		  execute 'edit' fnameescape(f)
+		  if &filetype !=# 'bpfc' || !exists('b:current_syntax') | call add(out, f . ': not set up') | endif
+		  for i in getloclist(0)
+		    if i.type ==# 'E' | call add(out, f . ':' . i.lnum . ': ' . i.text) | endif
+		  endfor
+		endfor
+		call writefile(out + ['done'], $BPFC_VIM_OUT)
+		qa!
+	EOF
+	find "$PWD/dist/examples" "$PWD/programs" -name '*.bpfc' > "$T/vim.list"
+	BPFC_VIM_LIST=$T/vim.list BPFC_VIM_OUT=$T/vim.out timeout 120 vim -es -N -i NONE -n -u NONE \
+		--cmd "source $R/$V" -S "$T/check.vim" </dev/null >/dev/null 2>&1
+	check "Vim: no errors shown in any example or program" eval '[ "$(cat "$T/vim.out" 2>/dev/null)" = done ]'
+	[ "$(cat "$T/vim.out" 2>/dev/null)" = done ] || sed 's/^/    /' "$T/vim.out" 2>/dev/null
+else
+	test_skip "Vim: the examples in the editor (no vim 8.2+ with +eval)"
+fi
 check "XDP and TC examples in the bpfc docs" eval \
 	'test -f "$R/usr/share/doc/bpfc/examples/xdp/router.bpfc" && test -f "$R/usr/share/doc/bpfc/examples/xdp/ip-lib.bpfc" && test -f "$R/usr/share/doc/bpfc/examples/tc/policer.bpfc"'
 check "installed generator is the source one (default DATADIR)" cmp -s programs/dataplane/bpfc-dataplane-gen "$R/usr/sbin/bpfc-dataplane-gen"
@@ -233,6 +266,7 @@ else
 		done
 		check "bpfc itself has no files of a program" eval '! grep -qE "dataplane|ecmp|flowmon|linkcap|bpfc-programs" "$T/core"'
 		check "bpfc itself has the binaries" eval 'grep -qx /usr/sbin/bpfc "$T/core" && grep -qx /usr/sbin/bpfcd "$T/core"'
+		check "bpfc has the Vim support" eval 'grep -qx "/$V" "$T/core" && grep -qx /usr/share/nvim/site/plugin/bpfc.vim "$T/core"'
 		check "bpfc owns /var/lib/bpfc/interfaces.d and the sysusers file" eval \
 			'grep -qx /var/lib/bpfc/interfaces.d "$T/core" && grep -qx /usr/lib/sysusers.d/bpfc.conf "$T/core"'
 		rpm -qp --scripts "$rpmf" > "$T/scripts" 2>/dev/null
@@ -314,6 +348,7 @@ else
 			'grep -qx /usr/sbin/bpfc "$T/deb-core" && grep -qx /usr/sbin/bpfcd "$T/deb-core" &&
 			 grep -qx /usr/libexec/bpfc/frontends/acl "$T/deb-core" && grep -q "/systemd/system/bpfcd.service$" "$T/deb-core" &&
 			 grep -q "/systemd/system/bpfcd-netns@.service$" "$T/deb-core"'
+		check "deb: bpfc has the Vim support" eval 'grep -qx "/$V" "$T/deb-core" && grep -qx /usr/share/nvim/site/plugin/bpfc.vim "$T/deb-core"'
 		check "deb: bpfc owns /var/lib/bpfc/interfaces.d and the sysusers file" eval \
 			'grep -qx /var/lib/bpfc/interfaces.d/ "$T/deb-core" && grep -qx /usr/lib/sysusers.d/bpfc.conf "$T/deb-core"'
 		check "deb: the container entrypoint is only in bpfc-container" eval \

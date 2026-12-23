@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Vim and Neovim support for `.bpfc` files:** coloring, indenting and
+  syntax checking. `:BpfcCheck` also runs the compiler. The `bpfc` package
+  installs it for every user; on OpenWrt it is a package of its own,
+  `bpfc-vim`. The settings are described at the top of
+  [dist/vim/bpfc.vim](dist/vim/bpfc.vim).
+
 ## 0.2.0 (2026-12-18)
 
 0.2.0 changes what some bpfc programs mean, and refuses some that 0.1.x

@@ -175,6 +175,16 @@ fi
 %dir %{_sysconfdir}/bpfc/frontends
 %dir %{_sysconfdir}/bpfc/acl.d
 %{_sysusersdir}/bpfc.conf
+# Vim and Neovim support. The directories belong to vim-filesystem and
+# neovim too; owned here as well, so neither has to be installed.
+%dir %{_datadir}/vim
+%dir %{_datadir}/vim/vimfiles
+%dir %{_datadir}/vim/vimfiles/plugin
+%{_datadir}/vim/vimfiles/plugin/bpfc.vim
+%dir %{_datadir}/nvim
+%dir %{_datadir}/nvim/site
+%dir %{_datadir}/nvim/site/plugin
+%{_datadir}/nvim/site/plugin/bpfc.vim
 %dir %{_localstatedir}/lib/bpfc
 %dir %{_localstatedir}/lib/bpfc/interfaces.d
 %dir %{_localstatedir}/lib/bpfc/netns
@@ -233,6 +243,9 @@ fi
 %{_docdir}/%{name}-flowmon/
 
 %changelog
+* Tue Dec 22 2026 bpfc maintainers <brun064@gmail.com> - @VERSION@-@RELEASE@
+- Vim and Neovim support for .bpfc files: coloring, indenting and syntax
+  checking (/usr/share/vim/vimfiles/plugin/bpfc.vim)
 * Thu Dec 10 2026 bpfc maintainers <brun064@gmail.com> - @VERSION@-@RELEASE@
 - bpfc-flowmon: flows for users who aren't root. bpfc-flows-snapshot.service
   (and @<netns>) runs bpfc-flows --snapshot /run/bpfc-flows --every 5, a

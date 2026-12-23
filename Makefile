@@ -51,7 +51,7 @@ RPMTOP     = $(CURDIR)/rpmbuild
 RPMBUILD_OPTS ?=
 TARBALL    = bpfc-$(VERSION).tar.gz
 
-.PHONY: coverage fuzz check-compile check-dataplane check-ecmp check-linkcap check-all all clean install install-core install-container install-programs dist rpm srpm deb apk arch openwrt-feed check
+.PHONY: coverage fuzz check-compile check-dataplane check-ecmp check-linkcap check-all all clean install install-core install-vim install-container install-programs dist rpm srpm deb apk arch openwrt-feed check
 
 all: $(TARGET) $(DAEMON) $(CTL) $(FRONTENDS)
 
@@ -73,7 +73,7 @@ $(CTL): bpfcd/bpfcctl.c $(COMMON_SRC) $(COMMON_HDR)
 # (debian/rules does).
 install: install-core install-container install-programs install-flowmon
 
-install-core: all
+install-core: all install-vim
 	install -D -m 0755 $(TARGET) $(DESTDIR)$(SBINDIR)/bpfc
 	install -D -m 0755 $(DAEMON) $(DESTDIR)$(SBINDIR)/bpfcd
 	install -D -m 0755 $(CTL) $(DESTDIR)$(SBINDIR)/bpfcctl
@@ -112,6 +112,14 @@ install-core: all
 	install -d -m 0755 $(DESTDIR)$(DOCDIR)/examples/acl/acl.d
 	install -m 0644 dist/examples/acl/*.acl $(DESTDIR)$(DOCDIR)/examples/acl/
 	install -m 0644 dist/examples/acl/acl.d/*.acl $(DESTDIR)$(DOCDIR)/examples/acl/acl.d/
+
+# Vim and Neovim support for .bpfc files, where each finds system-wide plugins.
+# One file: Neovim's is a relative link to Vim's. Part of install-core; a
+# target of its own because OpenWrt has it in a separate package.
+install-vim:
+	install -D -m 0644 dist/vim/bpfc.vim $(DESTDIR)$(DATADIR)/vim/vimfiles/plugin/bpfc.vim
+	install -d -m 0755 $(DESTDIR)$(DATADIR)/nvim/site/plugin
+	ln -sf ../../../vim/vimfiles/plugin/bpfc.vim $(DESTDIR)$(DATADIR)/nvim/site/plugin/bpfc.vim
 
 install-container:
 	install -D -m 0755 dist/container/bpfcd-entrypoint $(DESTDIR)$(SBINDIR)/bpfcd-entrypoint

@@ -6,7 +6,7 @@
 #
 #   echo "src-link bpfc /path/to/bpfc/dist/openwrt" >> feeds.conf
 #   ./scripts/feeds update bpfc && ./scripts/feeds install -a -p bpfc
-#   make menuconfig                      # Network -> bpfc (bpfc-programs, bpfc-flowmon)
+#   make menuconfig                      # Network -> bpfc (bpfc-programs, bpfc-flowmon, bpfc-vim)
 #   make package/bpfc/compile V=s
 #
 # The packages land in bin/packages/<arch>/bpfc/. BPFC_SRC=<dir> builds
@@ -78,6 +78,19 @@ define Package/bpfc-flowmon/description
   retransmissions and loss), inside VLAN, PPPoE, PPP, MPLS, GRE, VXLAN and
   other encapsulations, and flowmon-dns adds DNS names. bpfc-flowmon-setup
   installs them for bpfcd; bpfc-flows shows the flows. bpfc-flows needs bash.
+endef
+
+# Not in bpfc itself, to save the flash on routers without a full vim.
+define Package/bpfc-vim
+  $(call Package/bpfc/Default)
+  TITLE:=Vim support for .bpfc files: coloring, indenting, syntax checking
+  PKGARCH:=all
+endef
+
+define Package/bpfc-vim/description
+  Colors, indents and checks .bpfc files in Vim 8.2 or later. Needs a vim
+  built with +eval (vim-fuller); it does nothing in the smaller ones or in
+  busybox vi.
 endef
 
 define Package/bpfc/conffiles
@@ -174,6 +187,13 @@ define Package/bpfc-flowmon/install
 	rm -rf $(1)/usr/lib/systemd $(1)/usr/lib/sysusers.d
 endef
 
+define Package/bpfc-vim/install
+	$(MAKE) -C $(PKG_BUILD_DIR) install-vim DESTDIR=$(1) $(BPFC_MAKE_VARS)
+	# OpenWrt has no Neovim
+	rm -rf $(1)/usr/share/nvim
+endef
+
 $(eval $(call BuildPackage,bpfc))
 $(eval $(call BuildPackage,bpfc-programs))
 $(eval $(call BuildPackage,bpfc-flowmon))
+$(eval $(call BuildPackage,bpfc-vim))

@@ -226,8 +226,8 @@ jobs:
           for f in bin/packages/"$ARCH"/bpfc/*.ipk bin/packages/"$ARCH"/bpfc/*.apk; do
             [ -f "$f" ] || continue
             case ${f##*/} in
-            # bpfc-programs is architecture "all": once, from the x86_64 build
-            bpfc-programs*) [ "$ARCH" = x86_64 ] || continue ;;
+            # these are architecture "all": once, from the x86_64 build
+            bpfc-programs*|bpfc-vim*) [ "$ARCH" = x86_64 ] || continue ;;
             esac
             cp "$f" out/
           done

@@ -133,6 +133,7 @@ Every suite needs `bash`, iproute2 (`ip`, `tc`) and a built tree. A suite that's
 | `curl` | rest |
 | `unshare`, `nsenter`, `setpriv` (util-linux) | netns, container, dedup, flowmon, install |
 | `busybox` | container |
+| `vim` 8.2 or later | install (optional: the examples and programs in the editor) |
 | `rpmbuild` (rpm-build) | install (optional: the RPM checks) |
 | `dpkg-buildpackage`, debhelper, pkgconf, systemd-dev | install (optional: the .deb checks) |
 | kernel MPLS (`modprobe mpls_router mpls_iptunnel`) | mpls, mpls-xdp, mpls-frag |
@@ -194,4 +195,5 @@ Some suites take their own flags when run directly. For example, `bash tests/tes
 - `source tests/lib.sh` for `test_pass`, `test_fail`, `test_skip`, `check <name> <command...>`, `require_root <suite>`, `require_cmds <suite> <command...>` and `tests_exit`.
 - A result is any output line that ends in PASS, FAIL or SKIP. End the suite with `tests_exit`, so failures from checks run in the background (`&`) count too.
 - Put a header comment at the top: what the suite tests, how to run it, what it needs, and its topology.
+- A new command or field needs an entry in the tables at the top of `dist/vim/bpfc.vim`, or Vim marks it as unknown. The `install` suite opens every example and included program in Vim and fails on an error.
 - A new packet or skb field needs a row in `tests/fields.tab` (and `bpfc -h`), then `tests/test-fields.sh --table` to refresh the table in doc/language.md. A new frame is a `frame` line of hex.
