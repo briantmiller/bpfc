@@ -70,7 +70,7 @@ let s:words = {
       \ 'calc-map': [5,6], 'xor-packet': [3,5], 'xor-packet-keyed': [4,6],
       \ 'zero-buffer': [3,4], 'zero-buffer-keyed': [4,5],
       \ 'strip-l2': [3,3], 'insert-l2': [2,3], 'remove-l2': [2,3],
-      \ 'save-packet': [3,5], 'save-packet-keyed': [4,6],
+      \ 'save-packet': [3,5], 'save-packet-keyed': [4,6], 'lz-compress': [4,5], 'lz-decompress': [4,5],
       \ 'load-packet': [3,5], 'load-packet-keyed': [4,6],
       \ 'pack': [3,32], 'hash': [4,32], 'unpack': [3,32], 'count': [3,32], 'log': [3,4],
       \ 'transport': [8,8], 'prefix-map': [2,5], 'prefix': [3,4], 'ringbuf-map': [2,3],

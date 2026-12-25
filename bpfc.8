@@ -398,6 +398,11 @@ TCP or UDP, with the checksum.
 .BI "shared-buffer-map " "map [entries [value_size]]"
 Declare a per-CPU (1 entry) or shared buffer map before it is used, with smaller values than the default 18000 bytes (and 10000 entries). A copy at a constant offset in the buffer may fill the rest of the entry; with a variable offset, offset and length are each capped at \fIvalue_size\fR/2. A pinned map of other sizes is replaced; one used without a declaration keeps its own sizes.
 .TP
+.BI "lz-compress " "map len out [max]"
+.TQ
+.BI "lz-decompress " "map len out [max]"
+Compress (decompress) bytes 0..\fIlen\fR\-1 (1\-2048) of the per-CPU buffer-map entry (at least 12352 bytes) into offset 2048 of the same entry; \fIout\fR is the output length, 0 when it would exceed \fImax\fR (compress: \fIlen\fR\-1; decompress: 2048) or the input is malformed. Byte-oriented LZ77, 2 KiB window. Uses \fBbpf_loop\fR (kernel 5.17) and needs the BPF JIT.
+.TP
 .BI "xor-packet " "map len [src [dst]]"
 .TQ
 .BI "xor-packet-keyed " "map key len [src [dst]]"

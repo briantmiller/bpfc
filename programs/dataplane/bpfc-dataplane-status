@@ -52,6 +52,14 @@ Settings for set/unset (take effect at once, survive program reloads,
   probe-train MS|off        probe-train-max N       probe-train-skip PCT
   capacity-percentile P|off
   peer IP[:PORT]            local-address IP        keepalive SEC|off  (carrier udp)
+  CAP-out on|off            CAP-in accept|refuse    (CAP: shim int fec arq probe;
+                                                     -in also train, compress)
+  compress-out off|on|survey                        caps-interval SEC
+  caps-timeout SEC          caps-grace SEC          compress-max-rate RATE|0
+  compress-min-bytes N      compress-min-pct N      compress-min-size N
+  compress-backoff SEC      compress-fail-limit N
+A change to what this end sends or accepts is advertised to the peer at once;
+"unset CAP-out" / "unset CAP-in" returns that one feature to the generated value.
 Times take ms, s or m. Buffer sizes (ARQ ring, duplicate window, FEC slots)
 are fixed when the programs are generated: regenerate to change them.
 EOF
@@ -94,7 +102,10 @@ load_settings() {   # generated settings from the program header, then runtime o
          [probe_ms]=10000 [backoff]=6 [probe_min]=600 [cong_pct]=85 [cong_delay_ms]=20 [loss_smooth]=2000
          [floor]=0 [cap_window_ms]=0 [profile]=none [link_rate]=0 [rtt_ms]=0 [sizing_bytes]=1000 [dup_words]=16 [fec_slots]=16
          [train_ms]=0 [train_max]=64 [train_skip]=10 [cap_pct]=0
-         [carrier]=ethernet [udp_port]=0 [peer]=- [local]=0.0.0.0 [protect]=all [ip_max]=1492)
+         [carrier]=ethernet [udp_port]=0 [peer]=- [local]=0.0.0.0 [protect]=all [ip_max]=1492
+         [caps_want]=63 [caps_accept]=63 [caps_supported]=63 [caps_interval_ms]=10000 [caps_timeout_ms]=120000
+         [caps_grace_ms]=5000 [comp_mode]=1 [comp_ok]=0 [comp_max_kbps]=8000 [comp_min_bytes]=32 [comp_min_pct]=8
+         [comp_min_size]=128)
     if [ -r "$f" ]; then
         local line kv
         line=$(sed -n 's/^# dataplane: //p' "$f" | head -1)
@@ -126,13 +137,41 @@ load_settings() {   # generated settings from the program header, then runtime o
     [ "${SET[cap_window_ms]}" -ge 86400000 ] && SET[cap_window_ms]=0     # "off" at runtime
     [ "${SET[floor]}" -gt 15 ] && SET[floor]=0
     [ "${SET[fec_mode]}" = 3 ] && SET[fec_mode]=0
+    c=$(g CFG 27); [ "$c" -gt 0 ] && SET[caps_want]=$((c - 1))
+    c=$(g CFG 28); [ "$c" -gt 0 ] && SET[caps_accept]=$((c - 1))
+    c=$(g CFG 29); [ "$c" -gt 0 ] && SET[caps_interval_ms]=$c
+    c=$(g CFG 30); [ "$c" -gt 0 ] && SET[caps_timeout_ms]=$c
+    c=$(g CFG 31); [ "$c" -gt 0 ] && SET[caps_grace_ms]=$((c - 1))
+    c=$(g CFG 32); [ "$c" -gt 0 ] && SET[comp_mode]=$c
+    c=$(g CFG 33); [ "$c" -gt 0 ] && SET[comp_max_kbps]=$((c - 1))
+    c=$(g CFG 34); [ "$c" -gt 0 ] && SET[comp_min_bytes]=$((c - 1))
+    c=$(g CFG 35); [ "$c" -gt 0 ] && SET[comp_min_pct]=$((c - 1))
+    c=$(g CFG 36); [ "$c" -gt 0 ] && SET[comp_min_size]=$c
     return 0
+}
+
+# capability bits (keep in step with bpfc-dataplane-gen)
+CAP_NAMES=(shim int fec arq probe train compress)
+cap_bit() { local i; for i in "${!CAP_NAMES[@]}"; do [ "${CAP_NAMES[$i]}" = "$1" ] && { echo $((1 << i)); return 0; }; done; return 1; }
+caps_str() {   # caps_str <mask>: "shim fec arq", or "none"
+    local i out=""
+    for i in "${!CAP_NAMES[@]}"; do [ $(( $1 & (1 << i) )) -ne 0 ] && out+="${out:+ }${CAP_NAMES[$i]}"; done
+    echo "${out:-none}"
+}
+caps_json() {  # caps_json <mask>: ["shim", "fec"]
+    local i out=""
+    for i in "${!CAP_NAMES[@]}"; do [ $(( $1 & (1 << i) )) -ne 0 ] && out+="${out:+, }\"${CAP_NAMES[$i]}\""; done
+    echo "[$out]"
 }
 
 # ---------------------------------------------------------------- formatting
 
 pct() {        # basis points -> "1.23 %"
     printf "%d.%02d %%" $(($1 / 100)) $(($1 % 100))
+}
+bytes() {      # bytes -> human
+    awk -v b="$1" 'BEGIN{ if (b >= 1e9) printf "%.3g GB", b/1e9; else if (b >= 1e6) printf "%.3g MB", b/1e6;
+                         else if (b >= 1e3) printf "%.3g kB", b/1e3; else printf "%d bytes", b }'
 }
 rate() {       # kbit/s -> human
     local k=$1
@@ -206,12 +245,66 @@ cfg_key() {    # setting name -> cfg map key
         fec-timeout) echo 12 ;; probe-min-bytes) echo 13 ;; fec-mode) echo 14 ;;
         congestion-delay) echo 15 ;; fec-floor) echo 16 ;; loss-smoothing) echo 17 ;;
         probe-rate) echo 6 ;; capacity-window) echo 18 ;; peer) echo 19 ;; local-address) echo 21 ;; keepalive) echo 22 ;;
-        probe-train) echo 23 ;; probe-train-max) echo 24 ;; probe-train-skip) echo 25 ;; capacity-percentile) echo 26 ;; *) return 1 ;;
+        probe-train) echo 23 ;; probe-train-max) echo 24 ;; probe-train-skip) echo 25 ;; capacity-percentile) echo 26 ;;
+        caps-interval) echo 29 ;; caps-timeout) echo 30 ;; caps-grace) echo 31 ;; compress-max-rate) echo 33 ;;
+        compress-min-bytes) echo 34 ;; compress-min-pct) echo 35 ;; compress-min-size) echo 36 ;;
+        compress-backoff) echo 37 ;; compress-fail-limit) echo 38 ;; *) return 1 ;;
     esac
+}
+
+# do_set_cap <iface> <cap> <out|in> <value|unset>: edit this end's mask
+# (cfg 27 sends, 28 accepts, as mask + 1) and advertise it to the peer now
+do_set_cap() {
+    local ifc="$1" cap="$2" dir="$3" val="$4" prefix bit key hdr gen cur v
+    bit=$(cap_bit "$cap")
+    prefix=$(find_prefix "$ifc")
+    hdr=$(ls "$CONFIG_DIR/$ifc"/egress/*.bpfc 2>/dev/null | head -1)
+    read_map CFG "${prefix}_cfg"
+    load_settings "$hdr"
+    if [ "$dir" = out ]; then
+        key=27; gen=$(sed -n 's/^# dataplane: .* caps_want=\([0-9]*\).*/\1/p' "$hdr" | head -1); cur=${SET[caps_want]}
+        case "$cap" in train|compress) [ "$cap" = compress ] || die "train-out follows probe-out" ;; esac
+    else
+        key=28; gen=$(sed -n 's/^# dataplane: .* caps_accept=\([0-9]*\).*/\1/p' "$hdr" | head -1); cur=${SET[caps_accept]}
+    fi
+    [ -n "$gen" ] || die "$ifc: the programs were generated without capability negotiation: regenerate them"
+    if [ "$cap" = compress ] && [ "${SET[comp_ok]}" != 1 ]; then
+        die "$ifc: the programs were generated without compression (compress-support): regenerate them"
+    fi
+    if [ "$val" = unset ]; then
+        v=$(( (cur & ~bit) | (gen & bit) ))
+    else
+        case "$dir:$val" in
+            out:on|in:accept) v=$((cur | bit)) ;;
+            out:off|in:refuse) v=$((cur & ~bit)) ;;
+            out:*) die "$cap-out is on or off" ;;
+            *) die "$cap-in is accept or refuse" ;;
+        esac
+    fi
+    if [ "$v" -eq "$gen" ]; then v=0; else v=$((v + 1)); fi
+    "$BPFC" -m "$MAP_DIR" -w "${prefix}_cfg" "$key" "$v" >/dev/null || exit 1
+    "$BPFC" -m "$MAP_DIR" -w "${prefix}_tx" 70 1 >/dev/null || exit 1
+    if [ "$val" = unset ]; then echo "$ifc: $cap-$dir back to the generated value"
+    else echo "$ifc: $cap-$dir set to $val"; fi
 }
 
 do_set() {     # do_set <iface> <setting> <value|unset>
     local ifc="$1" name="$2" val="$3" key prefix
+    if [[ "$name" =~ ^(shim|int|fec|arq|probe|train|compress)-(out|in)$ ]]; then
+        if [ "$name" = compress-out ]; then
+            # the mode (cfg 32) and the send bit: survey needs nothing from the peer
+            local m b
+            case "$val" in off) m=1; b=off ;; on) m=2; b=on ;; survey) m=3; b=off ;; unset) m=0; b=unset ;;
+                *) die "compress-out is off, on or survey" ;; esac
+            do_set_cap "$ifc" compress out "$b" >/dev/null || exit 1
+            "$BPFC" -m "$MAP_DIR" -w "$(find_prefix "$ifc")_cfg" 32 "$m" >/dev/null || exit 1
+            if [ "$val" = unset ]; then echo "$ifc: compress-out back to the generated value"
+            else echo "$ifc: compress-out set to $val"; fi
+            return
+        fi
+        do_set_cap "$ifc" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "$val"
+        return
+    fi
     key=$(cfg_key "$name") || die "unknown setting '$name' (see -h)"
     prefix=$(find_prefix "$ifc")
     local map="${prefix}_cfg" v
@@ -289,6 +382,23 @@ do_set() {     # do_set <iface> <setting> <value|unset>
                     *) [[ "$val" =~ ^[0-9]+$ ]] && [ "$val" -ge 1 ] || die "arq-with-fec is keep, off or a number"
                        v=3; "$BPFC" -m "$MAP_DIR" -w "$map" 9 "$val" >/dev/null || exit 1 ;;
                 esac ;;
+            caps-interval|caps-timeout|compress-backoff)
+                v=$(parse_dur "$val" s) || die "$name is a time, e.g. 10s (a bare number is seconds)"
+                [ "$v" -ge 100 ] || die "$name must be at least 100 ms" ;;
+            caps-grace)
+                v=$(parse_dur "$val" s) || die "$name is a time, e.g. 5s (a bare number is seconds)"
+                [ "$v" -le 600000 ] || die "caps-grace is at most 10 min"; v=$((v + 1)) ;;
+            compress-max-rate)
+                [[ "${val,,}" =~ ^([0-9]+(\.[0-9]+)?)([kmg]?)$ ]] || die "$name is a rate, e.g. 8m (0: no limit)"
+                v=$(awk -v n="${BASH_REMATCH[1]}" -v u="${BASH_REMATCH[3]}" 'BEGIN{f = (u=="g")?1e6:(u=="m")?1e3:(u=="k")?1:0.001; printf "%d", n*f + 1}') ;;
+            compress-min-bytes)
+                [[ "$val" =~ ^[0-9]+$ ]] && [ "$val" -le 1000 ] || die "$name is 0-1000"; v=$((val + 1)) ;;
+            compress-min-pct)
+                [[ "$val" =~ ^[0-9]+$ ]] && [ "$val" -le 90 ] || die "$name is 0-90"; v=$((val + 1)) ;;
+            compress-min-size)
+                [[ "$val" =~ ^[0-9]+$ ]] && [ "$val" -ge 64 ] && [ "$val" -le 1480 ] || die "$name is 64-1480"; v=$val ;;
+            compress-fail-limit)
+                [[ "$val" =~ ^[0-9]+$ ]] && [ "$val" -ge 1 ] && [ "$val" -le 1000 ] || die "$name is 1-1000"; v=$val ;;
             *) [[ "$val" =~ ^[0-9]+$ ]] || die "$name needs a whole number"; v=$val ;;
         esac
         [ "$v" -gt 0 ] || die "$name must be greater than 0"
@@ -436,6 +546,19 @@ show() {
         esac
     fi
 
+    # Capabilities: what each direction uses, and why not the rest
+    local c_out c_in c_pw c_pa c_ps c_conf c_last c_grace=0 c_plain
+    c_out=$(g TX 74); c_in=$(g RX 97); c_pw=$(g TX 75); c_pa=$(g TX 76); c_ps=$(g TX 77)
+    c_conf=$(g TX 79); c_last=$(g TX 81); c_plain=$(g TX 86)
+    [ "$(g RX 99)" -gt "$now" ] && c_grace=$(g RX 98)
+    local c_state
+    if [ "$c_ps" -eq 0 ]; then c_state="no CAPS from the peer yet"
+    elif [ "$c_conf" -eq 0 ]; then c_state="peer heard, waiting for it to confirm ours"
+    else c_state="agreed"; fi
+    local z_tried z_comp z_saved z_off z_pct=0
+    z_tried=$(g TX 98); z_comp=$(g TX 92); z_saved=$(g TX 96); z_off=$(g TX 99)
+    [ "$z_off" -gt 0 ] && z_pct=$(( z_saved * 100 / z_off ))
+
     # Sizing: what the measured RTT and send rate need, against what the
     # programs were generated with (only meaningful while traffic flows).
     local size_warn="" need_arq=0 need_dup=0 pps=0 avg
@@ -481,7 +604,7 @@ show() {
         json)  emit_json; return ;;
     esac
     if [ $ONELINE -eq 1 ]; then
-        echo "$ifkv health=\"$health\" peer=$(mac $peer) peer_state=\"$peer_state\" out_loss_bp=$o_loss out_residual_bp=$o_res out_loss_window_bp=$(g TX 32) out_loss_packets=$(g TX 48) out_jitter_us=$o_jit out_queue_us=$o_owd rtt_us=$o_rtt capacity_kbps=$o_cap rate_kbps=$o_rate utilisation_pct=$o_util congested=$o_cong repair_failing=$(g TX 50) fec=$fec fec_k=$K parity=$(g TX 9) retransmitted=$(g TX 13) retx_unavailable=$(g TX 14) retx_suppressed=$(g TX 15) in_loss_bp=$i_loss in_residual_bp=$i_res in_loss_window_bp=$(g RX 27) in_loss_packets=$(g RX 41) in_capacity_samples=$(g RX 20) in_capacity_last_kbps=$(g RX 52) in_jitter_us=$i_jit in_queue_us=$i_owd in_capacity_kbps=$i_cap fec_rebuilt=$(g RX 6) arq_recovered=$(g RX 7) fec_failed=$(g RX 8) fec_bad=$(g RX 34) reordered=$(g RX 4) duplicates=$(g RX 3) redundant_repairs=$(( $(g RX 37) + $(g RX 38) )) peer_fec_k=$(g RX 30) bypassed=$(g TX 4) resyncs=$(g RX 36) carrier=$carrier carrier_peer=${c_peer:--} carrier_local=${c_local:--} carrier_received=$(g RX 93) carrier_refused=$(g RX 94) carrier_unsent=$(g TX 65) profile=${SET[profile]} sized_rate_bps=${SET[link_rate]} sized_rtt_ms=${SET[rtt_ms]} arq_depth=${SET[arq_depth]} arq_needed=$need_arq dup_window=$(( SET[dup_words] * 64 )) dup_needed=$need_dup sizing_ok=$( [ -z "$size_warn" ] && echo 1 || echo 0 )"
+        echo "$ifkv health=\"$health\" peer=$(mac $peer) peer_state=\"$peer_state\" out_loss_bp=$o_loss out_residual_bp=$o_res out_loss_window_bp=$(g TX 32) out_loss_packets=$(g TX 48) out_jitter_us=$o_jit out_queue_us=$o_owd rtt_us=$o_rtt capacity_kbps=$o_cap rate_kbps=$o_rate utilisation_pct=$o_util congested=$o_cong repair_failing=$(g TX 50) fec=$fec fec_k=$K parity=$(g TX 9) retransmitted=$(g TX 13) retx_unavailable=$(g TX 14) retx_suppressed=$(g TX 15) in_loss_bp=$i_loss in_residual_bp=$i_res in_loss_window_bp=$(g RX 27) in_loss_packets=$(g RX 41) in_capacity_samples=$(g RX 20) in_capacity_last_kbps=$(g RX 52) in_jitter_us=$i_jit in_queue_us=$i_owd in_capacity_kbps=$i_cap fec_rebuilt=$(g RX 6) arq_recovered=$(g RX 7) fec_failed=$(g RX 8) fec_bad=$(g RX 34) reordered=$(g RX 4) duplicates=$(g RX 3) redundant_repairs=$(( $(g RX 37) + $(g RX 38) )) peer_fec_k=$(g RX 30) bypassed=$(g TX 4) resyncs=$(g RX 36) carrier=$carrier carrier_peer=${c_peer:--} carrier_local=${c_local:--} carrier_received=$(g RX 93) carrier_refused=$(g RX 94) carrier_unsent=$(g TX 65) profile=${SET[profile]} sized_rate_bps=${SET[link_rate]} sized_rtt_ms=${SET[rtt_ms]} arq_depth=${SET[arq_depth]} arq_needed=$need_arq dup_window=$(( SET[dup_words] * 64 )) dup_needed=$need_dup sizing_ok=$( [ -z "$size_warn" ] && echo 1 || echo 0 ) caps_state=\"$c_state\" caps_out=$c_out caps_in=$c_in caps_want=${SET[caps_want]} caps_accept=${SET[caps_accept]} peer_caps_want=$c_pw peer_caps_accept=$c_pa peer_caps_supported=$c_ps caps_sent=$(g TX 72) caps_received=$(g TX 82) caps_grace=$c_grace peer_forgotten=$(g TX 85) sent_plain=$c_plain refused_frames=$(g RX 100) compress_mode=${SET[comp_mode]} compress_tried=$z_tried compressed=$z_comp compress_not_smaller=$(g TX 91) compress_saved_bytes=$z_saved compress_offered_bytes=$z_off compress_excluded=$(g TX 97) compress_rate_skipped=$(g TX 93) compress_flow_skipped=$(g TX 94) compress_paused=$(g TX 90) compress_survey=$(g TX 95) decompressed=$(g RX 101) decompress_failed=$(g RX 102)"
         return
     fi
 
@@ -507,6 +630,33 @@ show() {
             "${SET[protect]}" "${SET[ip_max]}" "$(g RX 93)" "$(g RX 94)"
     fi
     printf "  Maps        %s_* in %s\n" "$prefix" "$MAP_DIR"
+    printf "  Features    %s (%d CAPS sent, %d received%s)\n" "$c_state" "$(g TX 72)" "$(g TX 82)" \
+        "$( [ "$c_last" -gt 0 ] && echo ", last $(age $((now - c_last))) ago")"
+    printf "    Outbound  using: %s\n" "$(caps_str "$c_out")"
+    printf "              this end sends: %s; the peer accepts: %s\n" "$(caps_str "${SET[caps_want]}")" \
+        "$( [ "$c_ps" -ne 0 ] && caps_str "$((c_pa & c_ps))" || echo "(not known yet)")"
+    printf "    Inbound   decoding: %s%s\n" "$(caps_str "$c_in")" \
+        "$( [ "$c_grace" -ne 0 ] && echo "; still decoding $(caps_str "$c_grace") for $(age $(( $(g RX 99) - now )))")"
+    printf "              this end accepts: %s; the peer sends: %s\n" "$(caps_str "${SET[caps_accept]}")" \
+        "$( [ "$c_ps" -ne 0 ] && caps_str "$c_pw" || echo "(not known yet)")"
+    [ "$c_plain" -gt 0 ] && printf "              %d packets sent plain (before the peer accepted the shim)\n" "$c_plain"
+    [ "$(g RX 100)" -gt 0 ] && printf "              %d frames dropped: a feature this end does not accept\n" "$(g RX 100)"
+    [ "$(g TX 85)" -gt 0 ] && printf "              peer forgotten %d times (silent for %s)\n" "$(g TX 85)" "$(age ${SET[caps_timeout_ms]})"
+    if [ "${SET[comp_ok]}" = 1 ]; then
+        local zm=off; [ "${SET[comp_mode]}" = 2 ] && zm=on; [ "${SET[comp_mode]}" = 3 ] && zm=survey
+        printf "  Compress    %s" "$zm"
+        if [ "${SET[comp_mode]}" = 3 ]; then
+            printf ": %d of %d packets tried would compress, saving %s (%d %% of the bytes offered)\n" "$(g TX 95)" "$z_tried" "$(bytes $z_saved)" "$z_pct"
+        elif [ "${SET[comp_mode]}" = 2 ]; then
+            printf ": %d of %d packets tried sent compressed, %s saved (%d %% of the bytes offered)%s\n" "$z_comp" "$z_tried" "$(bytes $z_saved)" "$z_pct" \
+                "$( [ $((c_out & 64)) -eq 0 ] && echo "; the peer does not accept it")"
+        else echo; fi
+        if [ "${SET[comp_mode]}" != 1 ]; then
+            printf "              not smaller %d, excluded %d, flows left alone %d, above the rate limit %d%s\n" "$(g TX 91)" "$(g TX 97)" "$(g TX 94)" "$(g TX 93)" \
+                "$( [ "$(g TX 90)" -ne 0 ] && echo " (PAUSED: sending $(rate $(g TX 89)), limit $(rate ${SET[comp_max_kbps]}))")"
+        fi
+        [ $(( $(g RX 101) + $(g RX 102) )) -gt 0 ] && printf "              received: %d decompressed, %d failed\n" "$(g RX 101)" "$(g RX 102)"
+    fi
     [ -n "$size_warn" ] && printf "  Sizing      WARNING: %s\n" "$size_warn"
 
     echo "  Outbound $ifc -> peer, measured by the peer:"
@@ -675,6 +825,17 @@ emit_json() {
     j+="\"fecFailed\": $(g RX 8), \"fecBad\": $(g RX 34), \"packets\": $(g RX 2), \"reordered\": $(g RX 4), "
     j+="\"duplicates\": $(g RX 3), \"naksSent\": $(g RX 10), \"lateRepairs\": $(( $(g RX 37) + $(g RX 38) )), "
     j+="\"peerFecRatio\": $(g RX 30), \"resyncs\": $(g RX 36)}, "
+    j+="\"capabilities\": {\"state\": $(jstr "$c_state"), \"outbound\": $(caps_json $c_out), \"inbound\": $(caps_json $c_in), "
+    j+="\"sends\": $(caps_json ${SET[caps_want]}), \"accepts\": $(caps_json ${SET[caps_accept]}), "
+    j+="\"peerSends\": $(caps_json $c_pw), \"peerAccepts\": $(caps_json $c_pa), \"peerSupports\": $(caps_json $c_ps), "
+    j+="\"grace\": $(caps_json $c_grace), \"capsSent\": $(g TX 72), \"capsReceived\": $(g TX 82), "
+    j+="\"lastCapsMsec\": $( [ "$c_last" -gt 0 ] && echo $((now - c_last)) || echo null ), \"peerForgotten\": $(g TX 85), "
+    j+="\"sentPlain\": $c_plain, \"refusedFrames\": $(g RX 100)}, "
+    j+="\"compression\": {\"available\": $(jbool ${SET[comp_ok]}), \"mode\": $(jstr $( case ${SET[comp_mode]} in 2) echo on ;; 3) echo survey ;; *) echo off ;; esac )), "
+    j+="\"tried\": $z_tried, \"compressed\": $z_comp, \"wouldCompress\": $(g TX 95), \"notSmaller\": $(g TX 91), "
+    j+="\"savedBytes\": $z_saved, \"offeredBytes\": $z_off, \"savedPct\": $z_pct, \"excluded\": $(g TX 97), "
+    j+="\"flowsSkipped\": $(g TX 94), \"rateSkipped\": $(g TX 93), \"paused\": $(jbool $(g TX 90)), \"rateKbps\": $(g TX 89), "
+    j+="\"maxRateKbps\": ${SET[comp_max_kbps]}, \"decompressed\": $(g RX 101), \"decompressFailed\": $(g RX 102)}, "
     j+="\"sizing\": {\"ok\": $( [ -z "$size_warn" ] && echo true || echo false ), \"warning\": $warn, "
     j+="\"arqNeeded\": $need_arq, \"dupNeeded\": $need_dup}}"
     JSON_IF+=("$j")

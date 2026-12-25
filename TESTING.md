@@ -18,7 +18,7 @@ The tests live in `tests/`. One runner, `tests/run-tests.sh` (or `./test.sh`, wh
 | :--- | :--- | :--- |
 | `make check-compile` | no | `compile`: every field and command compiles, and bad programs get clear errors |
 | `make check` | yes | compile, preprocessor, stack, values, fields, keys, bpfcd, netns, rest, xdp, xdp-examples, tc-examples, flow-examples, acl, frontends, dedup, portscan, ecmp, container, install |
-| `make check-dataplane` | yes | `verifier-budget`, `dataplane`, `dataplane-udp` |
+| `make check-dataplane` | yes | `verifier-budget`, `dataplane`, `dataplane-udp`, `dataplane-caps` |
 | `make check-ecmp` | yes | `ecmp` |
 | `make check-linkcap` | yes | `linkcap` |
 | `make check-all` / `./test.sh` | yes | every suite, pytest included (about an hour) |
@@ -112,6 +112,7 @@ These attach programs to real interfaces inside network namespaces and send traf
 | `ecmp` | The bandwidth-aware ECMP layer on a router with three Ethernet members and a tunnel: the generator, flow placement per mode (l4, l3, l3+tos, l3-sym), fragments, that packets are forwarded as a router would forward them, load-based moves and policies, and `bpfc-ecmp-status`. |
 | `dataplane` | The FEC / INT / ARQ dataplane between two namespaces over a Layer-2 link. Loss is added by a bpfc program ahead of the dataplane, and a middle namespace adds 400 ms each way for the satellite (`geo`) profile tests. `tests/udp-verify.py` checks that every delivered datagram arrives intact. |
 | `dataplane-udp` | The dataplane's UDP carriers: `--carrier udp` through a router that NATs one site (carrier-grade NAT, the peer address learned), and `--carrier udp-inline` over a private routed WAN. |
+| `dataplane-caps` | Capability negotiation (one end only sends plain; each end refuses features per direction; runtime changes; the peer going away) and payload compression: compressible and random UDP and TCP with content checks, checksum offload on and off, loss repaired by FEC and ARQ, excluded ports, the rate limit, survey mode and the udp-inline carrier. The compression part needs `bpf_loop` and the BPF JIT and skips without them. |
 
 ## Tools the suites need
 
@@ -119,14 +120,14 @@ Every suite needs `bash`, iproute2 (`ip`, `tc`) and a built tree. A suite that's
 
 | Tool (RHEL package) | Needed by |
 | :--- | :--- |
-| `python3` | acl, keys, flow-examples, xdp, xdp-examples, tc-examples, dedup, portscan, flowmon, linkcap, ecmp, rest, dataplane, dataplane-udp |
+| `python3` | acl, keys, flow-examples, xdp, xdp-examples, tc-examples, dedup, portscan, flowmon, linkcap, ecmp, rest, dataplane, dataplane-udp, dataplane-caps |
 | `python3-scapy` | cve-2026-98432, pytest |
 | `python3-pytest` | pytest |
 | `tcpdump` | bpfc, nat, xdp, xdp-examples, tc-examples, pytest (optional in dataplane-udp, linkcap) |
-| `nc` / `ncat` (nmap-ncat) | bpfc, nat, loops, xdp, xdp-examples, dataplane, dataplane-udp |
+| `nc` / `ncat` (nmap-ncat) | bpfc, nat, loops, xdp, xdp-examples, dataplane, dataplane-udp, dataplane-caps |
 | `iperf` | frag, throttle |
 | `iperf3` | dataplane |
-| `ethtool` | frag, mpls, mpls-frag, throttle, xdp, xdp-examples, tc-examples, dataplane, dataplane-udp |
+| `ethtool` | frag, mpls, mpls-frag, throttle, xdp, xdp-examples, tc-examples, dataplane, dataplane-udp, dataplane-caps |
 | `nft` (nftables) | dataplane-udp |
 | `nstat` (iproute) | xdp-examples |
 | `gawk` | ecmp |

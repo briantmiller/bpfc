@@ -16,6 +16,7 @@
 #include <sys/ioctl.h>
 #include <arpa/inet.h>
 #include <linux/bpf.h>
+#include <linux/btf.h>
 #include <linux/rtnetlink.h>
 #include <linux/pkt_sched.h>
 #include <linux/tc_act/tc_bpf.h>
@@ -846,6 +847,13 @@ int bpf_syscall(int cmd, union bpf_attr *attr, unsigned int size) {
  * Loads the compiled eBPF instructions into the kernel.
  * If the verifier rejects the program, prints the detailed verification log.
  */
+/* BTF function info for programs with bpf_loop bodies (lz-compress) */
+static int prog_btf_fd = -1;
+static struct bpf_func_info prog_func_info[256];
+static int prog_func_info_cnt = 0;
+static int has_pseudo_func(void);
+static int build_prog_btf(void);
+
 int load_bpf_prog_mem() {
     /*
      * Load without a verifier log first: a log level 2 trace of a large
@@ -861,6 +869,17 @@ int load_bpf_prog_mem() {
     };
     // Program name set with -n; makes the program identifiable in bpftool/bpfcctl.
     memcpy(attr.prog_name, bpf_prog_name, sizeof(attr.prog_name));
+    /* bpf_loop bodies (lz-compress/lz-decompress) need BTF function info */
+    if (has_pseudo_func()) {
+        if (prog_btf_fd < 0 && build_prog_btf() < 0) {
+            fprintf(stderr, "Error: loading the program's BTF failed: %s\n", strerror(errno));
+            return -1;
+        }
+        attr.prog_btf_fd = prog_btf_fd;
+        attr.func_info = (unsigned long)prog_func_info;
+        attr.func_info_cnt = prog_func_info_cnt;
+        attr.func_info_rec_size = sizeof(struct bpf_func_info);
+    }
 
     int fd = bpf_syscall(BPF_PROG_LOAD, &attr, sizeof(attr));
     if (fd >= 0) return fd;
@@ -6933,6 +6952,501 @@ void compile_set_tstamp(const char *val) {
 }
 
 /*
+ * lz-compress / lz-decompress: a small LZ77 for packet payloads, run with
+ * bpf_loop (kernel 5.17) so the verifier checks the loop body once instead
+ * of every iteration. Both work on one per-CPU buffer-map entry:
+ *
+ *   bytes     0 .. 2047   input (put there with save-packet)
+ *   bytes  2048 .. 4095   output (take it with load-packet ... 2048 <dst>)
+ *   bytes  4096 .. 12287  compressor hash table (4096 x 16-bit positions)
+ *   bytes 12288 .. 12351  loop state
+ *
+ * Format: a series of
+ *   0x00-0x7F c         literal run: the next c + 1 bytes (1-128) are copied
+ *   0x80-0xFF c, d      match: copy (c >> 3 & 15) + 3 bytes (3-18) from
+ *                       ((c & 7) << 8 | d) + 1 bytes back (1-2048) in the output
+ * Every packet is compressed on its own (no history between packets), so loss
+ * and reordering never break decompression. Greedy, one hash probe per
+ * position: fast and small, typically 1.5-3x on text, nothing on data that is
+ * already compressed or encrypted.
+ *
+ * The loop body is a static subprogram appended after the program, passed to
+ * bpf_loop with a BPF_PSEUDO_FUNC load; the kernel then needs BTF function
+ * info for every subprogram, which load_bpf_prog_mem() builds.
+ */
+#ifndef BPF_FUNC_loop
+#define BPF_FUNC_loop 181
+#endif
+#ifndef BPF_PSEUDO_FUNC
+#define BPF_PSEUDO_FUNC 4
+#endif
+#define LZ_OUT 2048
+#define LZ_HT 4096
+#define LZ_MAXLEN 2048
+#define LZ_STATE 12288
+#define LZ_VSIZE_C 12352
+#define LZ_VSIZE_D 12352
+
+enum { LZSUB_C, LZSUB_D, LZSUB_N };
+#define MAX_LZ_CALLS 64
+static struct { int idx, sub, map_fd; } lz_calls[MAX_LZ_CALLS];
+static int num_lz_calls = 0;
+
+/* Assembler for the loop bodies (bigger than the XDP one). */
+static struct bpf_insn la_buf[1024];
+static int la_n, la_lab[64], la_fix[256][2], la_nfix;
+static void la(struct bpf_insn i) { la_buf[la_n++] = i; }
+static void la_j(struct bpf_insn i, int label) { la_fix[la_nfix][0] = la_n; la_fix[la_nfix++][1] = label; la(i); }
+static void la_label(int l) { la_lab[l] = la_n; }
+static void la_begin(void) { la_n = 0; la_nfix = 0; for (int i = 0; i < 64; i++) la_lab[i] = -1; }
+static void la_end(void) {
+    for (int i = 0; i < la_nfix; i++) {
+        if (la_lab[la_fix[i][1]] < 0) { fprintf(stderr, "internal error: lz label %d\n", la_fix[i][1]); exit(1); }
+        la_buf[la_fix[i][0]].off = la_lab[la_fix[i][1]] - la_fix[i][0] - 1;
+    }
+    for (int i = 0; i < la_n; i++) emit(la_buf[i]);
+}
+#define LJ(OP, R, IMM)  ((struct bpf_insn){.code=BPF_JMP|BPF_OP(OP)|BPF_K, .dst_reg=R, .imm=IMM})
+#define LJX(OP, R, S)   ((struct bpf_insn){.code=BPF_JMP|BPF_OP(OP)|BPF_X, .dst_reg=R, .src_reg=S})
+#define LJA             ((struct bpf_insn){.code=BPF_JMP|BPF_JA})
+#define LAI(OP, D, I)   BPF_ALU64_IMM(OP, D, I)
+#define LAR(OP, D, S)   BPF_ALU64_REG(OP, D, S)
+#define LLD(SZ, D, S, O) BPF_LDX_MEM(SZ, D, S, O)
+#define LST(SZ, D, S, O) BPF_STX_MEM(SZ, D, S, O)
+#define LMOV(D, S)      BPF_MOV64_REG(D, S)
+#define LMOVI(D, I)     BPF_MOV64_IMM(D, I)
+
+/*
+ * Loop state, 8 slots of 8 bytes at LZ_STATE in the map value. It lives in
+ * the map, not on the stack, so the verifier sees unknown values in the body
+ * and checks it once instead of following every iteration.
+ */
+enum { LC_N = 0, LC_A = 8, LC_B = 16, LC_C = 24, LC_D = 32, LC_LIM = 40, LC_E = 48, LC_ST = 56 };
+
+/*
+ * R6 = the map value, R7 = its loop state; return 1 if none. The caller
+ * passes the value's address in its own stack (bpf_loop's ctx, R2), so the
+ * body has no stack frame of its own: the program and the body together may
+ * use at most 512 bytes of stack, and other instructions take all of it.
+ */
+static void la_value(int map_fd, int L_none) {
+    (void)map_fd;
+    la(LLD(BPF_DW, BPF_REG_6, BPF_REG_2, 0));
+    la_j(LJ(BPF_JEQ, BPF_REG_6, 0), L_none);
+    la(LMOV(BPF_REG_7, BPF_REG_6));
+    la(LAI(BPF_ADD, BPF_REG_7, LZ_STATE));
+}
+
+/*
+ * Compressor body. ctx (R7): N input length, A position, B output length,
+ * C offset of the open literal run's control byte, D its length (0: none
+ * open), LIM most output allowed, ST status (1 done, 2 failed).
+ * R6 value, R8 pos, R9 out.
+ */
+static void lzsub_c(int map_fd) {
+    enum { F = 0, DONE, LIT, NEWRUN, LITW, RET0, M_END, MATCH, NONE };
+    la_begin();
+    la_value(map_fd, NONE);
+    la(LLD(BPF_DW, BPF_REG_8, BPF_REG_7, LC_A));
+    la(LLD(BPF_DW, BPF_REG_9, BPF_REG_7, LC_B));
+    la(LLD(BPF_DW, BPF_REG_1, BPF_REG_7, LC_N));
+    la_j(LJX(BPF_JGE, BPF_REG_8, BPF_REG_1), DONE);
+    /* a match needs 3 bytes left */
+    la(LMOV(BPF_REG_2, BPF_REG_8));
+    la(LAI(BPF_ADD, BPF_REG_2, 3));
+    la_j(LJX(BPF_JGT, BPF_REG_2, BPF_REG_1), LIT);
+    /* R3 = &in[pos]; R4 = b0 << 16 | b1 << 8 | b2 */
+    la(LMOV(BPF_REG_3, BPF_REG_8));
+    la(LAI(BPF_AND, BPF_REG_3, LZ_MAXLEN - 1));
+    la(LAR(BPF_ADD, BPF_REG_3, BPF_REG_6));
+    la(LLD(BPF_B, BPF_REG_4, BPF_REG_3, 0));
+    la(LAI(BPF_LSH, BPF_REG_4, 8));
+    la(LLD(BPF_B, BPF_REG_5, BPF_REG_3, 1));
+    la(LAR(BPF_OR, BPF_REG_4, BPF_REG_5));
+    la(LAI(BPF_LSH, BPF_REG_4, 8));
+    la(LLD(BPF_B, BPF_REG_5, BPF_REG_3, 2));
+    la(LAR(BPF_OR, BPF_REG_4, BPF_REG_5));
+    /* hash: (v * 0x9E3779B1) >> 20, 12 bits; slot = ht + hash * 2 */
+    la(LMOV(BPF_REG_5, BPF_REG_4));
+    la(((struct bpf_insn){.code=BPF_ALU|BPF_MUL|BPF_K, .dst_reg=BPF_REG_5, .imm=(int)0x9E3779B1}));
+    la(((struct bpf_insn){.code=BPF_ALU|BPF_RSH|BPF_K, .dst_reg=BPF_REG_5, .imm=20}));
+    la(LAI(BPF_AND, BPF_REG_5, 4095));
+    la(LAI(BPF_LSH, BPF_REG_5, 1));
+    la(LAR(BPF_ADD, BPF_REG_5, BPF_REG_6));
+    la(LLD(BPF_H, BPF_REG_0, BPF_REG_5, LZ_HT));       /* candidate */
+    la(LST(BPF_H, BPF_REG_5, BPF_REG_8, LZ_HT));       /* remember this position */
+    /* a candidate must be earlier in this input, at most 2048 back */
+    la_j(LJX(BPF_JGE, BPF_REG_0, BPF_REG_8), LIT);
+    la(LMOV(BPF_REG_2, BPF_REG_8));
+    la(LAR(BPF_SUB, BPF_REG_2, BPF_REG_0));            /* R2 = distance */
+    la_j(LJ(BPF_JGT, BPF_REG_2, 2048), LIT);
+    /* same 3 bytes? R5 = &in[cand] */
+    la(LMOV(BPF_REG_5, BPF_REG_0));
+    la(LAI(BPF_AND, BPF_REG_5, LZ_MAXLEN - 1));
+    la(LAR(BPF_ADD, BPF_REG_5, BPF_REG_6));
+    la(LLD(BPF_B, BPF_REG_0, BPF_REG_5, 0));
+    la(LAI(BPF_LSH, BPF_REG_0, 8));
+    la(LLD(BPF_B, BPF_REG_1, BPF_REG_5, 1));
+    la(LAR(BPF_OR, BPF_REG_0, BPF_REG_1));
+    la(LAI(BPF_LSH, BPF_REG_0, 8));
+    la(LLD(BPF_B, BPF_REG_1, BPF_REG_5, 2));
+    la(LAR(BPF_OR, BPF_REG_0, BPF_REG_1));
+    la_j(LJX(BPF_JNE, BPF_REG_0, BPF_REG_4), LIT);
+    /* room for the 2 bytes? */
+    la(LMOV(BPF_REG_0, BPF_REG_9));
+    la(LAI(BPF_ADD, BPF_REG_0, 2));
+    la(LLD(BPF_DW, BPF_REG_1, BPF_REG_7, LC_LIM));
+    la_j(LJX(BPF_JGT, BPF_REG_0, BPF_REG_1), F);
+    /* extend: R4 = length (3..18), R1 = bytes left (n - pos) */
+    la(LMOVI(BPF_REG_4, 3));
+    la(LLD(BPF_DW, BPF_REG_1, BPF_REG_7, LC_N));
+    la(LAR(BPF_SUB, BPF_REG_1, BPF_REG_8));
+    for (int k = 3; k < 18; k++) {
+        la_j(LJ(BPF_JLE, BPF_REG_1, k), M_END);
+        la(LLD(BPF_B, BPF_REG_0, BPF_REG_3, k));
+        la(LLD(BPF_B, BPF_REG_9, BPF_REG_5, k));       /* R9 reloaded after */
+        la_j(LJX(BPF_JNE, BPF_REG_0, BPF_REG_9), M_END);
+        la(LAI(BPF_ADD, BPF_REG_4, 1));
+    }
+    la_label(M_END);
+    la(LLD(BPF_DW, BPF_REG_9, BPF_REG_7, LC_B));
+    /* out[o] = 0x80 | (len - 3) << 3 | (dist - 1) >> 8; out[o + 1] = dist - 1 */
+    la(LAI(BPF_SUB, BPF_REG_2, 1));
+    la(LMOV(BPF_REG_0, BPF_REG_4));
+    la(LAI(BPF_SUB, BPF_REG_0, 3));
+    la(LAI(BPF_LSH, BPF_REG_0, 3));
+    la(LAI(BPF_OR, BPF_REG_0, 0x80));
+    la(LMOV(BPF_REG_1, BPF_REG_2));
+    la(LAI(BPF_RSH, BPF_REG_1, 8));
+    la(LAI(BPF_AND, BPF_REG_1, 7));
+    la(LAR(BPF_OR, BPF_REG_0, BPF_REG_1));
+    la(LMOV(BPF_REG_1, BPF_REG_9));
+    la(LAI(BPF_AND, BPF_REG_1, LZ_MAXLEN - 1));
+    la(LAR(BPF_ADD, BPF_REG_1, BPF_REG_6));
+    la(LST(BPF_B, BPF_REG_1, BPF_REG_0, LZ_OUT));
+    la(LST(BPF_B, BPF_REG_1, BPF_REG_2, LZ_OUT + 1));
+    la(LAI(BPF_ADD, BPF_REG_9, 2));
+    la(LAR(BPF_ADD, BPF_REG_8, BPF_REG_4));
+    la(BPF_ST_MEM(BPF_DW, BPF_REG_7, LC_D, 0));       /* a literal run starts afresh */
+    la_j(LJA, RET0);
+
+    /* literal: a new run if none is open or it is full (128) */
+    la_label(LIT);
+    la(LLD(BPF_DW, BPF_REG_9, BPF_REG_7, LC_B));
+    la(LLD(BPF_DW, BPF_REG_4, BPF_REG_7, LC_D));
+    la(LLD(BPF_DW, BPF_REG_1, BPF_REG_7, LC_LIM));
+    la_j(LJ(BPF_JEQ, BPF_REG_4, 0), NEWRUN);
+    la_j(LJ(BPF_JGE, BPF_REG_4, 128), NEWRUN);
+    la(LMOV(BPF_REG_0, BPF_REG_9));
+    la(LAI(BPF_ADD, BPF_REG_0, 1));
+    la_j(LJX(BPF_JGT, BPF_REG_0, BPF_REG_1), F);
+    la_j(LJA, LITW);
+    la_label(NEWRUN);
+    la(LMOV(BPF_REG_0, BPF_REG_9));
+    la(LAI(BPF_ADD, BPF_REG_0, 2));
+    la_j(LJX(BPF_JGT, BPF_REG_0, BPF_REG_1), F);
+    la(LST(BPF_DW, BPF_REG_7, BPF_REG_9, LC_C));
+    la(LAI(BPF_ADD, BPF_REG_9, 1));
+    la(LMOVI(BPF_REG_4, 0));
+    la_label(LITW);
+    /* out[o] = in[pos]; run length + 1; control byte = length - 1 */
+    la(LMOV(BPF_REG_3, BPF_REG_8));
+    la(LAI(BPF_AND, BPF_REG_3, LZ_MAXLEN - 1));
+    la(LAR(BPF_ADD, BPF_REG_3, BPF_REG_6));
+    la(LLD(BPF_B, BPF_REG_0, BPF_REG_3, 0));
+    la(LMOV(BPF_REG_1, BPF_REG_9));
+    la(LAI(BPF_AND, BPF_REG_1, LZ_MAXLEN - 1));
+    la(LAR(BPF_ADD, BPF_REG_1, BPF_REG_6));
+    la(LST(BPF_B, BPF_REG_1, BPF_REG_0, LZ_OUT));
+    la(LAI(BPF_ADD, BPF_REG_9, 1));
+    la(LAI(BPF_ADD, BPF_REG_4, 1));
+    la(LST(BPF_DW, BPF_REG_7, BPF_REG_4, LC_D));
+    la(LLD(BPF_DW, BPF_REG_1, BPF_REG_7, LC_C));
+    la(LAI(BPF_AND, BPF_REG_1, LZ_MAXLEN - 1));
+    la(LAR(BPF_ADD, BPF_REG_1, BPF_REG_6));
+    la(LMOV(BPF_REG_0, BPF_REG_4));
+    la(LAI(BPF_SUB, BPF_REG_0, 1));
+    la(LST(BPF_B, BPF_REG_1, BPF_REG_0, LZ_OUT));
+    la(LAI(BPF_ADD, BPF_REG_8, 1));
+
+    la_label(RET0);
+    la(LST(BPF_DW, BPF_REG_7, BPF_REG_8, LC_A));
+    la(LST(BPF_DW, BPF_REG_7, BPF_REG_9, LC_B));
+    la(LMOVI(BPF_REG_0, 0));
+    la(BPF_EXIT_INSN());
+    la_label(DONE);
+    la(BPF_ST_MEM(BPF_DW, BPF_REG_7, LC_ST, 1));
+    la(LMOVI(BPF_REG_0, 1));
+    la(BPF_EXIT_INSN());
+    la_label(F);
+    la(BPF_ST_MEM(BPF_DW, BPF_REG_7, LC_ST, 2));
+    la_label(NONE);
+    la(LMOVI(BPF_REG_0, 1));
+    la(BPF_EXIT_INSN());
+    la_end();
+}
+
+/*
+ * Decompressor body. ctx (R7): N input length, A input position, B output
+ * length, C mode (1 literal, 2 match), D bytes left in this item, E match
+ * distance, LIM most output allowed, ST status (1 done, 2 failed).
+ */
+static void lzsub_d(int map_fd) {
+    enum { F = 0, DONE, ITEM, LITC, MATC, RET0, TOK_M, NONE };
+    la_begin();
+    la_value(map_fd, NONE);
+    la(LLD(BPF_DW, BPF_REG_8, BPF_REG_7, LC_A));
+    la(LLD(BPF_DW, BPF_REG_9, BPF_REG_7, LC_B));
+    la(LLD(BPF_DW, BPF_REG_4, BPF_REG_7, LC_D));
+    la(LLD(BPF_DW, BPF_REG_1, BPF_REG_7, LC_N));
+    la_j(LJ(BPF_JNE, BPF_REG_4, 0), ITEM);
+    /* next token */
+    la_j(LJX(BPF_JGE, BPF_REG_8, BPF_REG_1), DONE);
+    la(LMOV(BPF_REG_3, BPF_REG_8));
+    la(LAI(BPF_AND, BPF_REG_3, LZ_MAXLEN - 1));
+    la(LAR(BPF_ADD, BPF_REG_3, BPF_REG_6));
+    la(LLD(BPF_B, BPF_REG_0, BPF_REG_3, 0));
+    la(LAI(BPF_ADD, BPF_REG_8, 1));
+    la_j(LJ(BPF_JGE, BPF_REG_0, 0x80), TOK_M);
+    la(LAI(BPF_ADD, BPF_REG_0, 1));
+    la(LST(BPF_DW, BPF_REG_7, BPF_REG_0, LC_D));
+    la(BPF_ST_MEM(BPF_DW, BPF_REG_7, LC_C, 1));
+    la_j(LJA, RET0);
+    la_label(TOK_M);
+    la_j(LJX(BPF_JGE, BPF_REG_8, BPF_REG_1), F);
+    la(LMOV(BPF_REG_3, BPF_REG_8));
+    la(LAI(BPF_AND, BPF_REG_3, LZ_MAXLEN - 1));
+    la(LAR(BPF_ADD, BPF_REG_3, BPF_REG_6));
+    la(LLD(BPF_B, BPF_REG_2, BPF_REG_3, 0));
+    la(LAI(BPF_ADD, BPF_REG_8, 1));
+    la(LMOV(BPF_REG_1, BPF_REG_0));
+    la(LAI(BPF_AND, BPF_REG_1, 7));
+    la(LAI(BPF_LSH, BPF_REG_1, 8));
+    la(LAR(BPF_OR, BPF_REG_1, BPF_REG_2));
+    la(LAI(BPF_ADD, BPF_REG_1, 1));                     /* distance */
+    la_j(LJX(BPF_JGT, BPF_REG_1, BPF_REG_9), F);       /* before the start */
+    la(LST(BPF_DW, BPF_REG_7, BPF_REG_1, LC_E));
+    la(LAI(BPF_RSH, BPF_REG_0, 3));
+    la(LAI(BPF_AND, BPF_REG_0, 15));
+    la(LAI(BPF_ADD, BPF_REG_0, 3));
+    la(LST(BPF_DW, BPF_REG_7, BPF_REG_0, LC_D));
+    la(BPF_ST_MEM(BPF_DW, BPF_REG_7, LC_C, 2));
+    la_j(LJA, RET0);
+
+    /* one byte of the current item */
+    la_label(ITEM);
+    la(LLD(BPF_DW, BPF_REG_2, BPF_REG_7, LC_LIM));
+    la_j(LJX(BPF_JGE, BPF_REG_9, BPF_REG_2), F);
+    la(LMOV(BPF_REG_5, BPF_REG_9));
+    la(LAI(BPF_AND, BPF_REG_5, LZ_MAXLEN - 1));
+    la(LAR(BPF_ADD, BPF_REG_5, BPF_REG_6));            /* &out[op] - LZ_OUT */
+    la(LLD(BPF_DW, BPF_REG_2, BPF_REG_7, LC_C));
+    la_j(LJ(BPF_JEQ, BPF_REG_2, 2), MATC);
+    la_label(LITC);
+    la_j(LJX(BPF_JGE, BPF_REG_8, BPF_REG_1), F);
+    la(LMOV(BPF_REG_3, BPF_REG_8));
+    la(LAI(BPF_AND, BPF_REG_3, LZ_MAXLEN - 1));
+    la(LAR(BPF_ADD, BPF_REG_3, BPF_REG_6));
+    la(LLD(BPF_B, BPF_REG_0, BPF_REG_3, 0));
+    la(LAI(BPF_ADD, BPF_REG_8, 1));
+    la(LST(BPF_B, BPF_REG_5, BPF_REG_0, LZ_OUT));
+    la(LAI(BPF_ADD, BPF_REG_9, 1));
+    la(LAI(BPF_SUB, BPF_REG_4, 1));
+    la(LST(BPF_DW, BPF_REG_7, BPF_REG_4, LC_D));
+    la_j(LJA, RET0);
+    la_label(MATC);
+    la(LLD(BPF_DW, BPF_REG_2, BPF_REG_7, LC_E));
+    la(LMOV(BPF_REG_3, BPF_REG_9));
+    la(LAR(BPF_SUB, BPF_REG_3, BPF_REG_2));
+    la(LAI(BPF_AND, BPF_REG_3, LZ_MAXLEN - 1));
+    la(LAR(BPF_ADD, BPF_REG_3, BPF_REG_6));
+    la(LLD(BPF_B, BPF_REG_0, BPF_REG_3, LZ_OUT));
+    la(LST(BPF_B, BPF_REG_5, BPF_REG_0, LZ_OUT));
+    la(LAI(BPF_ADD, BPF_REG_9, 1));
+    la(LAI(BPF_SUB, BPF_REG_4, 1));
+    la(LST(BPF_DW, BPF_REG_7, BPF_REG_4, LC_D));
+
+    la_label(RET0);
+    la(LST(BPF_DW, BPF_REG_7, BPF_REG_8, LC_A));
+    la(LST(BPF_DW, BPF_REG_7, BPF_REG_9, LC_B));
+    la(LMOVI(BPF_REG_0, 0));
+    la(BPF_EXIT_INSN());
+    la_label(DONE);
+    la(BPF_ST_MEM(BPF_DW, BPF_REG_7, LC_ST, 1));
+    la(LMOVI(BPF_REG_0, 1));
+    la(BPF_EXIT_INSN());
+    la_label(F);
+    la(BPF_ST_MEM(BPF_DW, BPF_REG_7, LC_ST, 2));
+    la_label(NONE);
+    la(LMOVI(BPF_REG_0, 1));
+    la(BPF_EXIT_INSN());
+    la_end();
+}
+
+/* Appends one loop body per (kind, map) used and points the calls at them. */
+void lz_finish(void) {
+    for (int i = 0; i < num_lz_calls; i++) {
+        int start = -1;
+        for (int j = 0; j < i; j++)
+            if (lz_calls[j].sub == lz_calls[i].sub && lz_calls[j].map_fd == lz_calls[i].map_fd) {
+                start = prog[lz_calls[j].idx].imm + lz_calls[j].idx + 1;
+                break;
+            }
+        if (start < 0) {
+            start = prog_idx;
+            if (lz_calls[i].sub == LZSUB_C) lzsub_c(lz_calls[i].map_fd);
+            else lzsub_d(lz_calls[i].map_fd);
+        }
+        prog[lz_calls[i].idx].imm = start - lz_calls[i].idx - 1;
+    }
+}
+
+/*
+ * lz-compress <MAP> <len | %VAR> <OUT_VAR> [<max | %VAR>]
+ * lz-decompress <MAP> <len | %VAR> <OUT_VAR> [<max | %VAR>]
+ * OUT_VAR = the length written at 2048, or 0: compress gives 0 when the
+ * result would be longer than max (default len - 1, i.e. not smaller);
+ * decompress gives 0 on input it cannot decode or that grows past max
+ * (default 2048).
+ */
+void compile_lz(int decompress, const char *map, const char *len_arg, const char *out_var, const char *max_arg) {
+    int map_fd = get_or_create_buffer_map(map, 1, 1);
+    int mi = map_index_by_fd(map_fd);
+    uint32_t need = decompress ? LZ_VSIZE_D : LZ_VSIZE_C;
+    if (mi < 0 || maps[mi].vsize < need) {
+        fprintf(stderr, "Error: %s needs a buffer-map of at least %u bytes ('buffer-map %s %u' before it)\n",
+                decompress ? "lz-decompress" : "lz-compress", need, map, need);
+        exit(1);
+    }
+    if (num_lz_calls >= MAX_LZ_CALLS) { fprintf(stderr, "Error: too many lz-compress/lz-decompress (%d)\n", MAX_LZ_CALLS); exit(1); }
+    int v_off = allocate_var(out_var, 8);
+    int skip[8], ns = 0;
+    emit(BPF_ST_MEM(BPF_DW, BPF_REG_10, v_off, 0));
+    /* N: 1..2048 and LIM: max, default len - 1 (compress) or 2048, at most 2048 */
+    emit_load_operand(BPF_REG_1, len_arg);
+    skip[ns++] = prog_idx;
+    emit(LJ(BPF_JEQ, BPF_REG_1, 0));
+    skip[ns++] = prog_idx;
+    emit(LJ(BPF_JGT, BPF_REG_1, LZ_MAXLEN));
+    emit(BPF_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_1, -16));
+    if (max_arg) emit_load_operand(BPF_REG_2, max_arg);
+    else if (decompress) emit(LMOVI(BPF_REG_2, LZ_MAXLEN));
+    else { emit(LMOV(BPF_REG_2, BPF_REG_1)); emit(LAI(BPF_SUB, BPF_REG_2, 1)); }
+    emit(LJ(BPF_JLE, BPF_REG_2, LZ_MAXLEN));
+    prog[prog_idx - 1].off = 1;
+    emit(LMOVI(BPF_REG_2, LZ_MAXLEN));
+    emit(BPF_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_2, -24));
+    /* R7 = the loop state in the map value */
+    emit(BPF_ST_MEM(BPF_W, BPF_REG_10, -4, 0));
+    emit(((struct bpf_insn){.code = 0x18, .dst_reg = BPF_REG_1, .src_reg = 1, .imm = map_fd}));
+    emit(((struct bpf_insn){.code = 0x00}));
+    emit(LMOV(BPF_REG_2, BPF_REG_10));
+    emit(LAI(BPF_ADD, BPF_REG_2, -4));
+    emit(BPF_CALL_FUNC(BPF_FUNC_map_lookup_elem));
+    skip[ns++] = prog_idx;
+    emit(LJ(BPF_JEQ, BPF_REG_0, 0));
+    emit(LMOV(BPF_REG_7, BPF_REG_0));
+    emit(BPF_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_0, -32));
+    emit(LAI(BPF_ADD, BPF_REG_7, LZ_STATE));
+    emit(BPF_LDX_MEM(BPF_DW, BPF_REG_1, BPF_REG_10, -16));
+    emit(BPF_STX_MEM(BPF_DW, BPF_REG_7, BPF_REG_1, LC_N));
+    emit(BPF_LDX_MEM(BPF_DW, BPF_REG_2, BPF_REG_10, -24));
+    emit(BPF_STX_MEM(BPF_DW, BPF_REG_7, BPF_REG_2, LC_LIM));
+    for (int o = LC_A; o <= LC_ST; o += 8)
+        if (o != LC_LIM) emit(BPF_ST_MEM(BPF_DW, BPF_REG_7, o, 0));
+    /* bpf_loop(nr, body, &value (fp-32), 0): compress needs n + 1 turns, decompress at
+     * most (output + input + 1) */
+    if (decompress) emit(LAI(BPF_ADD, BPF_REG_1, LZ_MAXLEN + 1));
+    else emit(LAI(BPF_ADD, BPF_REG_1, 1));
+    lz_calls[num_lz_calls].idx = prog_idx;
+    lz_calls[num_lz_calls].sub = decompress ? LZSUB_D : LZSUB_C;
+    lz_calls[num_lz_calls++].map_fd = map_fd;
+    emit(((struct bpf_insn){.code = 0x18, .dst_reg = BPF_REG_2, .src_reg = BPF_PSEUDO_FUNC, .imm = 0}));
+    emit(((struct bpf_insn){.code = 0x00}));
+    emit(LMOV(BPF_REG_3, BPF_REG_10));
+    emit(LAI(BPF_ADD, BPF_REG_3, -32));
+    emit(LMOVI(BPF_REG_4, 0));
+    emit(BPF_CALL_FUNC(BPF_FUNC_loop));
+    /* done (status 1) and, decompressing, no item cut short */
+    emit(BPF_LDX_MEM(BPF_DW, BPF_REG_1, BPF_REG_7, LC_ST));
+    skip[ns++] = prog_idx;
+    emit(LJ(BPF_JNE, BPF_REG_1, 1));
+    if (decompress) {
+        emit(BPF_LDX_MEM(BPF_DW, BPF_REG_1, BPF_REG_7, LC_D));
+        skip[ns++] = prog_idx;
+        emit(LJ(BPF_JNE, BPF_REG_1, 0));
+    }
+    emit(BPF_LDX_MEM(BPF_DW, BPF_REG_1, BPF_REG_7, LC_B));
+    emit(BPF_STX_MEM(BPF_DW, BPF_REG_10, BPF_REG_1, v_off));
+    for (int i = 0; i < ns; i++) prog[skip[i]].off = prog_idx - skip[i] - 1;
+}
+
+/*
+ * BTF for programs with bpf_loop bodies: the kernel needs a BTF FUNC for
+ * every subprogram once one is passed as a callback. One "int" type, one
+ * function prototype without arguments, a FUNC per subprogram (the main one
+ * global, the others static).
+ */
+
+static int has_pseudo_func(void) {
+    for (int i = 0; i < prog_idx; i++)
+        if (prog[i].code == 0x18 && prog[i].src_reg == BPF_PSEUDO_FUNC) return 1;
+    return 0;
+}
+
+static int cmp_int(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+
+/* Builds the BTF and func_info; 0, or -1 (errno set) */
+static int build_prog_btf(void) {
+    int starts[256], n = 0;
+    starts[n++] = 0;
+    for (int i = 0; i < prog_idx; i++) {
+        int t = -1;
+        if (prog[i].code == (BPF_JMP | BPF_CALL) && prog[i].src_reg == BPF_PSEUDO_CALL) t = i + prog[i].imm + 1;
+        if (prog[i].code == 0x18 && prog[i].src_reg == BPF_PSEUDO_FUNC) t = i + prog[i].imm + 1;
+        if (t < 0) continue;
+        int dup = 0;
+        for (int j = 0; j < n; j++) if (starts[j] == t) dup = 1;
+        if (!dup && n < 256) starts[n++] = t;
+    }
+    qsort(starts, n, sizeof(int), cmp_int);
+    /* strings: "\0int\0f0\0f1\0..." */
+    static char strs[4096];
+    int sl = 0;
+    strs[sl++] = 0;
+    int int_name = sl; memcpy(strs + sl, "int", 4); sl += 4;
+    int fname[256];
+    for (int i = 0; i < n; i++) { fname[i] = sl; sl += snprintf(strs + sl, sizeof(strs) - sl, "bpfc_f%d", i) + 1; }
+    /* types: 1 int, 2 proto, 3.. funcs */
+    static uint32_t types[4 + 3 + 3 * 256];
+    int tl = 0;
+    types[tl++] = int_name; types[tl++] = (BTF_KIND_INT << 24); types[tl++] = 4;
+    types[tl++] = (BTF_INT_SIGNED << 24) | 32;
+    types[tl++] = 0; types[tl++] = (BTF_KIND_FUNC_PROTO << 24); types[tl++] = 1;
+    for (int i = 0; i < n; i++) {
+        types[tl++] = fname[i];
+        types[tl++] = (BTF_KIND_FUNC << 24) | (i == 0 ? BTF_FUNC_GLOBAL : BTF_FUNC_STATIC);
+        types[tl++] = 2;
+        prog_func_info[i].insn_off = starts[i];
+        prog_func_info[i].type_id = 3 + i;
+    }
+    prog_func_info_cnt = n;
+    static unsigned char blob[sizeof(struct btf_header) + sizeof(types) + sizeof(strs)];
+    struct btf_header *h = (struct btf_header *)blob;
+    memset(h, 0, sizeof(*h));
+    h->magic = BTF_MAGIC; h->version = BTF_VERSION; h->hdr_len = sizeof(*h);
+    h->type_off = 0; h->type_len = tl * 4; h->str_off = tl * 4; h->str_len = sl;
+    memcpy(blob + sizeof(*h), types, tl * 4);
+    memcpy(blob + sizeof(*h) + tl * 4, strs, sl);
+    union bpf_attr a;
+    memset(&a, 0, sizeof(a));
+    a.btf = (unsigned long)blob;
+    a.btf_size = sizeof(*h) + tl * 4 + sl;
+    prog_btf_fd = bpf_syscall(BPF_BTF_LOAD, &a, sizeof(a));
+    return prog_btf_fd < 0 ? -1 : 0;
+}
+
+/*
  * calc-map <add|or|and|xor|xchg> <MAP> <key|%VAR> <val|%VAR> [OLD_VAR]
  * Atomically applies the operation to the 64-bit value stored under key,
  * creating the entry (as 0) first if it is missing. With OLD_VAR (always
@@ -8483,6 +8997,8 @@ void help(const char *arg0) {
 	"xor-packet <MAP> <len> [src [dst]]"	,"XOR len packet bytes from src into the per-CPU buffer at dst (multiple of 8)",
 	"xor-packet-keyed <MAP> <key> <len> ..."	,"same for a shared buffer entry; atomic, so several CPUs can fold into one buffer",
 	"zero-buffer[-keyed] <MAP> [key] <len> [dst]"	,"zero len bytes (rounded up to 8) of a buffer entry",
+	"lz-compress <MAP> <len> <OUT> [max]"	,"compress bytes 0..len-1 of a per-CPU buffer (12352+ bytes) to 2048..; OUT = length, 0 if not below max (len-1); kernel 5.17",
+	"lz-decompress <MAP> <len> <OUT> [max]"	,"decompress bytes 0..len-1 of a per-CPU buffer to 2048..; OUT = length, 0 if malformed or over max (2048)",
 	"array-map <MAP> <entries>"		,"declare an array of 64-bit values, keys 0..entries-1 (never evicted, unlike the default hash maps)",
 	"hash-map <MAP> <entries>"		,"declare the default LRU hash map with entries instead of 10000",
 	"calc-map <op> <MAP> <key> <val> [OLD]"	,"atomic add, or, and, xor or xchg on a map value (created as 0); OLD gets the previous value",
@@ -11255,6 +11771,7 @@ static int check_word_count(char **tok, int t, int phase) {
         {"buffer-map", 2, 3}, {"shared-buffer-map", 2, 4}, {"array-map", 3, 3}, {"hash-map", 3, 3},
         {"calc-map", 5, 6}, {"xor-packet", 3, 5}, {"xor-packet-keyed", 4, 6},
         {"zero-buffer", 3, 4}, {"zero-buffer-keyed", 4, 5},
+        {"lz-compress", 4, 5}, {"lz-decompress", 4, 5},
         {"strip-l2", 3, 3}, {"insert-l2", 2, 3}, {"remove-l2", 2, 3},
         {"save-packet", 3, 5}, {"save-packet-keyed", 4, 6}, {"load-packet", 3, 5}, {"load-packet-keyed", 4, 6},
     };
@@ -12148,6 +12665,9 @@ static int process_cmd_1(char *cmd, const char *dir) {
             // Syntax: xor-packet-keyed <MAP> <key> <len> [src_off [dst_off]]
             int map_fd = get_or_create_buffer_map(a1,0,1);
             compile_buffer_op(map_fd, a2, a3, t > 4 ? tok[4] : NULL, t > 5 ? tok[5] : NULL, 0);
+	} else if ((strcmp(op, "lz-compress")==0 || strcmp(op, "lz-decompress")==0) && t > 3) {
+            // Syntax: lz-compress|lz-decompress <MAP> <len|%VAR> <OUT_VAR> [max|%VAR]
+            compile_lz(op[3] == 'd', a1, a2, tok[3], t > 4 ? tok[4] : NULL);
 	} else if (strcmp(op, "zero-buffer")==0 && t > 2) {
             // Syntax: zero-buffer <MAP> <len> [dst_off]
             int map_fd = get_or_create_buffer_map(a1,1,1);
@@ -12367,7 +12887,7 @@ static const char *pp_reserved[] = {
     "recalc-tcp-csum", "recalc-udp-csum", "reclassify", "redirect", "remove-l2", "tx",
     "redirect-neigh", "save-packet", "save-packet-keyed", "set", "set-reg-loop",
     "shared-buffer-map", "start-loop", "strip-l2", "tcp-option", "xor-packet", "xor-packet-keyed",
-    "zero-buffer", "zero-buffer-keyed",
+    "zero-buffer", "zero-buffer-keyed", "lz-compress", "lz-decompress",
     "include", "const", "define", "end-define", "repeat", "end-repeat", "break-repeat",
     "next-repeat", "when", "otherwise", "end-when", "name", "depends", "meta", "option", "UNIQUE", NULL
 };
@@ -13674,6 +14194,7 @@ int main(int argc, char **argv) {
         emit(BPF_EXIT_INSN());
     }
     xdp_finish();
+    lz_finish();
 
     if (check_only) {
         /* -T: the verifier's verdict, nothing attached. -i only supplies $IFNAME and friends. */

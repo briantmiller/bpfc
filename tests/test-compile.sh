@@ -687,6 +687,9 @@ badm() { local n=$1 msg=$2; shift 2; local out; out=$("$BPFC" $M "$@" 2>&1); loc
 	if [ $rc -ne 0 ] && [ $rc -lt 128 ] && [[ "$out" == *"$msg"* ]]; then test_pass "$n"; else test_fail "$n"; echo "    want '$msg'; got exit $rc:"; echo "$out" | head -2 | sed 's/^/    /'; fi; }
 okm  CC-over-rate-gbit     "match over-rate OR1 ip-src 1gbit burst 1mb; drop"
 okm  CC-over-rate-burst-m  "match over-rate OR2 ip-src 10mbit burst 2m; drop"
+okm  CC-lz-round-trip      "buffer-map Z 12352; match ip; save-packet Z 100 34 0; lz-compress Z 100 C; lz-decompress Z %C D 1480; set map M 1 %D; continue"
+okm  CC-lz-var-len-max     "buffer-map Z 12352; get ip-len L; lz-compress Z %L C %L; continue"
+badm CC-err-lz-small-map   "needs a buffer-map of at least 12352" "buffer-map Z 4096; lz-compress Z 100 C"
 badm CC-err-seen-usage     "usage: match seen"            "match seen SN ip-src"
 badm CC-err-seen-junk      "unexpected 'junk' after the time" "match seen SN ip-src within 5s junk"
 badm CC-err-rate-usage     "usage: match over-rate"       "match over-rate OR3 ip-src"

@@ -374,7 +374,7 @@ check-linkcap: $(TARGET)
 	bash tests/run-tests.sh $(TESTFLAGS) linkcap
 
 check-dataplane: $(TARGET)
-	bash tests/run-tests.sh $(TESTFLAGS) verifier-budget dataplane dataplane-udp
+	bash tests/run-tests.sh $(TESTFLAGS) verifier-budget dataplane dataplane-udp dataplane-caps
 
 # Every suite, including the network suites and pytest (root; about an hour).
 check-all: all

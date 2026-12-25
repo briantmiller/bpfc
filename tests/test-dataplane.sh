@@ -256,7 +256,7 @@ A $BPFC -i dpa0 -c
 echo "== map names"
 check "default prefix is dp + 8 base32 characters" sh -c "$GEN -i dpa0 --map-prefix | grep -Eq '^dp[a-z2-7]{8}\$'"
 check "same interface, same prefix; others differ" [ "$($GEN -i dpa0 --map-prefix)" = "$MP_dpa0" -a "$MP_dpa0" != "$MP_dpb0" ]
-check "any name the kernel allows (#, ;, +, 15 bytes)" sh -c "$GEN -i 'a#b;c+d' -o - | grep -q '^# dataplane: version=4 iface=a%23b%3Bc+d prefix=dp' && $GEN -i abcdefghijklmno --map-prefix >/dev/null"
+check "any name the kernel allows (#, ;, +, 15 bytes)" sh -c "$GEN -i 'a#b;c+d' -o - | grep -q '^# dataplane: version=[0-9]* iface=a%23b%3Bc+d prefix=dp' && $GEN -i abcdefghijklmno --map-prefix >/dev/null"
 check "':', '%', whitespace, '/' and 16 bytes refused" sh -c "! $GEN -i eth0:1 --map-prefix 2>/dev/null && ! $GEN -i 'e%d' --map-prefix 2>/dev/null && ! $GEN -i 'a b' --map-prefix 2>/dev/null && ! $GEN -i a/b --map-prefix 2>/dev/null && ! $GEN -i abcdefghijklmnop --map-prefix 2>/dev/null"
 check "--prefix limited to 10 characters" sh -c "$GEN -i x0 -P sat1 --map-prefix | grep -qx sat1 && ! $GEN -i x0 -P abcdefghijk --map-prefix 2>/dev/null"
 rm -rf $CONF/names; $GEN -i x0 -o $CONF/names >/dev/null
@@ -281,10 +281,10 @@ for args in "-i up0 --profile leo" \
 	$GEN $args -o $U/etc/interfaces.d >/dev/null; $GEN $args -o $U/fresh >/dev/null
 done
 for f in $U/etc/interfaces.d/*/*/*.bpfc; do
-	sed -i '2s/version=4 /version=3 /; 3a calc hton X 16;' "$f"
+	sed -i '2s/version=[0-9]* /version=3 /; 3a calc hton X 16;' "$f"
 done
 check "old programs do not compile any more"   sh -c "! $BPFC -T -i lo -d egress -f $U/etc/interfaces.d/up0/egress/100.bpfc >/dev/null 2>&1"
-check "--upgrade regenerates each interface"   sh -c "BPFC_ETC=$U/etc $GEN --upgrade | grep -c '^upgraded up[012] (dataplane version 3 -> 4' | grep -qx 3"
+check "--upgrade regenerates each interface"   sh -c "BPFC_ETC=$U/etc $GEN --upgrade | grep -c '^upgraded up[012] (dataplane version 3 -> 5' | grep -qx 3"
 check "the result is a fresh run's, file for file" diff -r $U/etc/interfaces.d $U/fresh
 check "a second --upgrade has nothing to do"   sh -c "[ -z \"\$(BPFC_ETC=$U/etc $GEN --upgrade)\" ]"
 check "upgraded programs compile"              sh -c "for f in $U/etc/interfaces.d/*/*/*.bpfc; do case \$f in */egress/*) d=egress;; *) d=ingress;; esac; $BPFC -T -i lo -d \$d -f \$f >/dev/null 2>&1 || exit 1; done"
@@ -292,7 +292,9 @@ rm -rf $U
 
 echo "== dataplane: clean link"
 install $NSA dpa0 && install $NSB dpb0
-check "generated programs load (6 per side)" [ "$(A tc filter show dev dpa0 ingress | grep -c 'bpf.*jited') $(A tc filter show dev dpa0 egress | grep -c 'bpf.*jited')" = "4 2" ]
+# 4 + 3 (caps), or 5 + 4 with compression (bpf_loop and the JIT)
+NI=$(ls $CONF/$NSA/dpa0/ingress | wc -l); NE=$(ls $CONF/$NSA/dpa0/egress | wc -l)
+check "generated programs load ($NI ingress, $NE egress)" [ "$(A tc filter show dev dpa0 ingress | grep -c 'bpf.*jited') $(A tc filter show dev dpa0 egress | grep -c 'bpf.*jited')" = "$NI $NE" -a $NE -ge 3 ]
 check "ping through the dataplane" A ping -c 3 -W 1 -q 10.77.0.2
 tcp_copy 5001 10.77.0.2 $CONF/tx.bin $CONF/rx.bin 30
 check "TCP 3 MB intact" cmp -s $CONF/tx.bin $CONF/rx.bin

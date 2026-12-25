@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- **Dataplane: capability negotiation** (generator version 5). The two ends
+  exchange CAPS frames and use a feature in a direction only when the sender
+  sends it and the receiver accepts it. Each end sets, per feature, what it
+  sends (`shim-out`, `int-out`, `fec-out`, `arq-out`, `probe-out`) and what
+  it accepts (`shim-in` ... `train-in`, `compress-in`), also at runtime with
+  `bpfc-dataplane-status set`. Until the peer answers, traffic goes out
+  plain, so the two ends can be deployed one at a time. `bpfcctl check`
+  upgrades version 4 programs; an upgraded end sends plain until its peer
+  runs version 5 too.
+- **Dataplane: payload compression** (`compress-out on|survey`). Packets that
+  shrink by `compress-min-bytes` and `compress-min-pct` are sent as IPComp
+  (protocol 108, a private CPI); ESP, AH and the ports of TLS, SSH, QUIC,
+  IKE, OpenVPN and WireGuard are never tried, nor are flows that keep not
+  compressing. Compression pauses above `compress-max-rate` (8 Mbit/s). Needs
+  `bpf_loop` and the BPF JIT; the generator checks and leaves it out with a
+  warning otherwise.
+- **`lz-compress` and `lz-decompress`**: LZ77 compression of a buffer-map
+  entry in a `bpf_loop`. Programs with loop bodies are loaded with BTF
+  function information.
+
 - **Vim and Neovim support for `.bpfc` files:** coloring, indenting and
   syntax checking. `:BpfcCheck` also runs the compiler. The `bpfc` package
   installs it for every user; on OpenWrt it is a package of its own,

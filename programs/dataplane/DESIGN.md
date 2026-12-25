@@ -33,6 +33,15 @@ the sender adapts:
   together with the queueing delay, tells loss caused by congestion apart
   from loss on the line. When the link is congested, FEC uses a fixed ratio
   instead of scaling up and adding more traffic.
+- **Capabilities.** The two ends tell each other what they send and what
+  they accept (CAPS frames), and a feature is used in a direction only when
+  the sender wants it and the receiver accepts and decodes it. Until the peer
+  answers, traffic goes out plain, so one end can be deployed before the
+  other. See [Capabilities](#capabilities).
+- **Compression.** Optional, per direction: packets that compress by enough
+  are sent compressed (IPComp-style marking, LZ in bpfc), encrypted traffic
+  is left alone, and compression pauses above a sending rate. See
+  [Compression](#compression).
 
 Each interface has its own maps (`<prefix>_*`, see [Map names](#map-names)),
 so several links run independently. Profiles (`direct`, `wan`, `geo`, `leo`, or your own) set the
@@ -47,6 +56,7 @@ defaults for a kind of link; see [Profiles and sizing](#profiles-and-sizing).
 | `profiles/*.profile` | Built-in profiles (installed in `/usr/share/bpfc/dataplane/profiles/`) |
 | `../tests/test-dataplane.sh` | End-to-end tests (network namespaces, an 800 ms link emulator, content checks; `make check-dataplane`) |
 | `../tests/test-dataplane-udp.sh` | The UDP carriers: a routed path with carrier-grade NAT, and a private routed WAN |
+| `../tests/test-dataplane-caps.sh` | Capability negotiation (one end only, per-direction refusal, runtime changes, caps-timeout) and compression (content checks, loss, exclusions, rate limit, survey, udp-inline) |
 | `../tests/link-emulator.py`, `../tests/udp-verify.py` | Test helpers: delayed link, datagrams with checked contents |
 
 ```
@@ -57,6 +67,8 @@ bpfc-dataplane-gen -i eth0 --setup-hints              # link settings, below
 systemctl reload bpfcd
 bpfc-dataplane-status [eth0 ...] [detail|json]       # or -d / -j; -1 for key=value lines
 bpfc-dataplane-status set eth0 fec-threshold 2      # unset eth0 fec-threshold
+bpfc-dataplane-status set eth0 fec-in refuse       # per feature and direction
+bpfc-dataplane-gen -i eth0 --profile geo --compress-out on
 ```
 
 The default output is a table, one row per interface, in the style of FRR's
@@ -203,6 +215,8 @@ before netfilter, so no firewall rule is needed for the port on this host
 
 | Hook | Priority | Program | Does |
 |---|---|---|---|
+| egress | 95 | caps | Sends CAPS frames; works out the features in use each way; caps-timeout and caps-grace |
+| egress | 98 | compress | Compression only: compresses (or, in survey mode, counts) |
 | egress | 100 | encapsulate | Sequence number, timestamp and shim; ARQ copy; hands over to 110 in `skb->cb` |
 | egress | 110 | fec | Per-CPU FEC block, parity, packet-pair probes |
 | ingress | 100 | control | Packet-pair samples. REPORT: stores what the peer measured, runs the FEC controller. NAK: retransmits |
@@ -211,6 +225,10 @@ before netfilter, so no firewall rule is needed for the port on this host
 | ingress | 130 | deliver | Folds FEC members into their block, decapsulates, delivers; sends NAKs and reports |
 | egress | 140 | carrier | UDP carriers only: wraps every dataplane frame in UDP |
 | ingress | 90 | carrier | UDP carriers only: unwraps the peer's UDP, learns its address |
+| ingress | 140 | decompress | Compression only: decompresses what parity and deliver hand on |
+
+The priorities follow the first one (`--priority`, default 100): caps at
+N-5, compress N-2, decompress N+40 (ingress).
 
 The work is split across priorities to keep each program well inside the
 verifier's 1,000,000-instruction budget. On kernel 6.18 (`bpfc -I` prints
@@ -272,6 +290,139 @@ the ring or window is too small.
 Settings marked `[runtime]` in `--show-profile` can also be changed on a
 running link (`bpfc-dataplane-status set`); buffer sizes need regenerating.
 
+## Capabilities
+
+Each end decides for itself what it **sends** (`<cap>-out on|off`) and what
+it **accepts** (`<cap>-in accept|refuse`), per feature and per direction. A
+feature is used from A to B when A sends it, B accepts it and B's programs
+support it. Nothing else is needed: a peer accepts whatever the other end
+wants to send unless it is configured to refuse it.
+
+| Bit | Feature | Sender side | Receiver side |
+|---|---|---|---|
+| 1 | shim | encapsulate (else plain IP) | decapsulate |
+| 2 | int | — | measure and send REPORTs |
+| 4 | fec | parity, FEC controller | rebuild from parity |
+| 8 | arq | keep copies, answer NAKs | send NAKs |
+| 16 | probe | packet pairs | turn pairs into capacity samples |
+| 32 | train | probe trains (follows `probe-out`) | time trains |
+| 64 | compress | compress | decompress |
+
+INT and ARQ are things the receiver does, so the receiver's side decides
+them: a receiver that does not accept `int` sends no reports, one that does
+not accept `arq` sends no NAKs (the sender then keeps nothing useful in its
+ring). `train-out` follows `probe-out`. With the `udp` carrier the shim is
+the carrier, so `shim-out off` and `shim-in refuse` are refused there.
+
+**CAPS frames** (shim type 7) carry: what this end sends, what it accepts,
+what its programs support (each 16 bits), a version, an epoch (a random
+number chosen when the maps are created) and the epoch of the peer it last
+heard. An end sends CAPS every second until the peer echoes its epoch, then
+every `caps-interval` (10 s), and at once after a change of settings. bpfc
+programs have no timers: a CAPS is a copy of a packet going out (cut to 68
+bytes), so "at once" means with the next packet, and an idle link sends none
+(it needs none either). When a
+CAPS arrives that does not yet echo our epoch, or carries a peer epoch we
+had not heard before, the control program answers it right away (it rewrites
+the frame and sends it back), so a handshake takes one round trip and a
+restarted peer (new epoch) is answered at once.
+
+**One end at a time.** Until a CAPS comes back, an end sends plain IP (counted:
+`_tx` 86). The other end has no programs yet and sees ordinary traffic; the
+CAPS frames themselves are 68-byte frames of EtherType 0x88B5, which a host
+without the dataplane drops. This assumes the peer runs this version or none
+at all; older versions are not negotiated with.
+
+**Keeping it.** The agreement stays while the peer is heard from: any
+dataplane frame (data, report or CAPS) counts, so lost CAPS on a lossy link
+do not undo it. After `caps-timeout` (120 s) without any, the peer is
+forgotten (`_tx` 85 counts it) and traffic goes plain until it answers again.
+
+**Changes.** `bpfc-dataplane-status set <if> fec-in refuse` (or any other
+`<cap>-in/-out`, also `unset`) takes effect at once and is advertised to the
+peer straight away. Frames already on their way for a feature this end just
+stopped accepting are still decoded for `caps-grace` (5 s); after that they
+are dropped (`_rx` 100). A frame for a feature this end refuses is dropped,
+not delivered undecoded.
+
+Authentication: none yet. CAPS frames, like reports and NAKs, are not
+authenticated: anyone who can put frames on the link (or, with a UDP carrier,
+send to the port) can change what is negotiated, as they could already forge
+reports. See [Limits](#limits) for what would close that.
+
+## Compression
+
+Off by default (`compress-out on`, or `survey` to count only what it would
+save). Per direction, negotiated like any feature: an end compresses only
+when the peer accepts it (`compress-in accept`, the default, if its programs
+have compression).
+
+**What is compressed.** IPv4 without options, not a fragment, IP payload of
+at least `compress-min-size` (128) bytes. Never: ESP (50), AH (51), IPComp
+(108), and the TCP and UDP ports in `compress-exclude` — by default 22, 443,
+465, 636, 853, 989, 990, 993, 995, 5061 and 8443 (TCP), and 443 (QUIC), 500,
+853, 1194, 4500 and 51820 (UDP): SSH, TLS, DTLS, QUIC, IKE/IPsec NAT-T,
+OpenVPN and WireGuard are encrypted and do not compress. Other encrypted
+traffic is found by trying: a flow whose packets do not compress
+`compress-fail-limit` (4) times in a row is left alone for
+`compress-backoff` (60 s) (`_lzf`, an LRU map of flow hashes).
+
+**When it is sent compressed.** Only if it saves at least
+`compress-min-bytes` (32) and `compress-min-pct` (8 %) of the IP payload,
+after the 6-byte header: otherwise the original goes out. As in IPComp
+(RFC 3173) the compressed packet is never larger than the original, and a
+packet that does not shrink is sent as it was.
+
+**Rate limit.** Compression costs CPU per byte. Above `compress-max-rate`
+(8 Mbit/s of IP traffic offered, measured every 500 ms) it pauses, and
+resumes below 90 % of it (`_tx` 90 is set while paused). Links faster than
+that rarely gain from compression; on slow links (satellite, radio) it can
+save a large share of text-like traffic. `0` removes the limit.
+
+**Format.** The IP header stays (addresses, TOS, TTL, ID), with protocol 108
+(IPComp) and the new length, then 6 bytes and the compressed transport header
+and payload:
+
+```
+next header:8 | code:8 | CPI:16 = 0xF0B5 | saved:16 | compressed bytes ...
+```
+
+CPI 0xF0B5 is in the private range of RFC 3173 (61440-65535) and names this
+format. `code` handles checksum offload: a locally sent TCP or UDP packet can
+still be waiting for its checksum, and the kernel or NIC then writes it at the
+original position (IP offset 36 for TCP, code 2; 26 for UDP, code 1), which
+now holds compressed bytes. `saved` keeps those two bytes; the receiver puts
+them back, decompresses and computes the TCP/UDP checksum. TCP needs 12
+compressed bytes for this, so shorter results are not sent.
+
+**Where.** Compression runs before encapsulation (egress N-2), so ARQ keeps
+the compressed packet and FEC protects it; decompression runs last on ingress
+(N+40), after the receiver, FEC rebuilds and duplicate checks, on what deliver
+and parity hand on. The parity frame of a block whose last member was
+compressed takes that member's `code`, so its saved checksum bytes are
+restored the same way. All carriers work (`udp-inline` puts protocol 108 in
+its source port like any other).
+
+**Algorithm.** Byte-oriented LZ77 with a 2 KiB window, no entropy coding
+(`lz-compress` / `lz-decompress` in bpfc, see [bpfc changes](#bpfc-changes)).
+A literal run is `0x00-0x7F` + 1 to 128 bytes; a match is two bytes,
+`1LLLLDDD DDDDDDDD`: length 3-18, distance 1-2048. One hash probe per
+position, greedy. Each packet is compressed on its own, so loss and
+reordering cost nothing, and there is no state to keep in step. Text, JSON,
+logs and HTTP headers typically shrink to 15-50 %; random data is detected in
+one pass and sent as it was. Decompression checks every length and distance:
+a malformed packet is dropped (`_rx` 102), never read or written out of
+bounds.
+
+**Kernel.** The loops need `bpf_loop` (kernel 5.17; RHEL 9 and 10 have it)
+and the BPF JIT (the kernel refuses loop bodies in interpreted programs).
+`compress-support auto` (default) has the kernel check a small loop program
+when the generator runs as root, else goes by the kernel version; when it is
+missing it warns with the reason (an old bpfc, the JIT off, no `bpf_loop`),
+generates no compression programs and does not advertise compression. The
+check uses `$BPFC`, else the bpfc of the source tree the generator is in,
+else the one in PATH. `yes` generates them anyway (for another host), `no` never.
+
 ## Wire format
 
 Ethernet header, EtherType **0x88B5**, then 8 bytes (big-endian, shown as a 64-bit word):
@@ -281,9 +432,15 @@ DATA / RETX   type:3 flags:5 | k:4 idx:4 | seq:16 | block:8 | ts:24        then 
 PARITY        type:3 flags:5 | 0:4 n:4   | saved:16 | block:8 | code:8 | seq_xor:16  then the parity bytes
 NAK           type:3 flags:5 | count:8   | first_seq:16 | 0:24
 REPORT        type:3 0:5     | 0 ...                                       then 11 x 8-byte values
+CAPS          type:3 0:5     | subtype:8 = 1 | 0 ...                       then the values below
 ```
 
-- **type:** 1 DATA, 2 PARITY, 3 RETX (retransmission), 4 NAK, 5 REPORT, 6 KEEPALIVE (carrier udp)
+- **type:** 1 DATA, 2 PARITY, 3 RETX (retransmission), 4 NAK, 5 REPORT, 6 KEEPALIVE (carrier udp), 7 CAPS
+- **CAPS** (68-byte frame): after the shim, a 20-byte IPv4 header (taken
+  from the packet the frame was made from; carriers use its addresses), then
+  at frame offset 50 `epoch:32 | peer_epoch:32` and at offset 60
+  `supported:16 | accepts:16 | sends:16 | version:8 | 0:8` (bytes 58-59 are
+  not used: checksum offload may write there).
 - **flags:**
   - 0x10: member of FEC block `block`, index `idx`, block size `k`
   - 0x08 / 0x04: probe copy 1 / 2 (head and tail of a train); both: a
@@ -548,7 +705,7 @@ covers the last window:
 ### Map names
 
 Map names are `<prefix>_<suffix>`, with suffixes `tx rx pcpu cfg arq atag
-ftx frx fsl dup`. The default prefix is `dp` followed by 8 base32 characters
+ftx frx fsl dup`, and `lz lzf` with compression. The default prefix is `dp` followed by 8 base32 characters
 (`a-z2-7`, 40 bits) of the interface name's SHA-256, e.g. `dptqzkrr7f` for
 `eth0`. Interface names may contain characters the kernel does not allow in
 object names and can be 15 bytes long; a hashed prefix gives names of 15
@@ -604,7 +761,17 @@ status script decodes them with `bpfc -r`.
 | 62 | udp: our address (learned) | 64 | udp-inline: addresses of the last packet sent (src << 32 \| dst) |
 | 65 | udp: not sent, no peer or local address yet | 66 | udp: peer address changes learned |
 | 67 | udp: last frame sent to the peer (ms) | 68 | udp: keepalives sent |
-| 69 | probe packets sent (all trains) | | |
+| 69 | probe packets sent (all trains) | 70 | CAPS due (send at once) |
+| 71 / 72 | last CAPS sent (ms) / CAPS sent | 73 | our epoch |
+| 74 | features in use towards the peer | 75 / 76 / 77 | peer: sends / accepts / supports |
+| 78 | peer's epoch | 79 | the peer echoed our epoch |
+| 81 / 82 | last CAPS received (ms) / CAPS received | 83 | accept mask last seen + 1 (grace) |
+| 85 | peer forgotten (caps-timeout) | 86 | sent plain (peer has not accepted the shim) |
+| 87 / 88 | compression rate window: start (ms) / bytes offered | 89 / 90 | offered rate kbit/s / paused (rate) |
+| 91 | tried, not smaller | 92 | sent compressed |
+| 93 / 94 | not tried: above the rate / flow left alone | 95 | survey: would compress |
+| 96 | bytes saved (survey: would save) | 97 | excluded (protocol or port) |
+| 98 / 99 | tried / IP bytes offered | | |
 
 `<prefix>_rx` — receiver side:
 
@@ -630,7 +797,9 @@ status script decodes them with `bpfc -r`.
 | 60–75 | last 16 capacity samples, kbit/s | 76–91 | when each was taken (ms) |
 | 92 | udp-inline: addresses of the last packet received | 93 / 94 | UDP carriers: frames received / refused |
 | 95 | udp: keepalives received | 96 | train fillers received |
-| 59 | train: timing restarted at the head-skip filler | | |
+| 59 | train: timing restarted at the head-skip filler | 97 | features decoded from the peer |
+| 98 / 99 | grace: features still decoded / until (ms) | 100 | frames dropped: feature not accepted |
+| 101 / 102 | decompressed / failed (dropped) | 103 | bytes restored |
 
 `<prefix>_cfg` holds runtime overrides; 0 or missing means the generated
 value. Use `bpfc-dataplane-status set`, or `bpfc -w <prefix>_cfg <key> <value>`.
@@ -648,6 +817,10 @@ value. Use `bpfc-dataplane-status set`, or `bpfc -w <prefix>_cfg <key> <value>`.
 | 21 | udp: local address | 22 | udp: keepalive, ms (≥ 1 day: off) |
 | 23 | probe train, ms (≥ 1 day: pairs) | 24 | probe train, most packets |
 | 25 | probe train skip, percent + 1 | 26 | capacity percentile (> 100: the pair rule) |
+| 27 / 28 | sends / accepts, feature mask + 1 | 29 / 30 | caps-interval / caps-timeout, ms |
+| 31 | caps-grace, ms + 1 | 32 | compression: 1 off, 2 on, 3 survey |
+| 33 | compress-max-rate, kbit/s + 1 | 34 / 35 | compress-min-bytes / -pct, + 1 |
+| 36 | compress-min-size | 37 / 38 | compress-backoff ms / compress-fail-limit |
 
 Also: `<prefix>_pcpu` (FEC block per CPU), `<prefix>_arq` (ring × 1504
 bytes), `<prefix>_ftx` (per-CPU 1504 bytes), `<prefix>_frx` (slots × 1504
@@ -672,6 +845,14 @@ New general-purpose instructions:
   offset still caps offset and length at half the entry each)
 - `bpfc -w`
 - `verified=` in `bpfc -I`
+- `lz-compress` / `lz-decompress <MAP> <len> <OUT> [max]` (generator v5):
+  LZ on bytes `save-packet` put in a buffer-map entry of 12,352 bytes
+  (input at 0, output at 2048, hash table and loop state after it); `OUT`
+  is the output length, 0 when it would exceed `max` or the input is
+  malformed. Built on `bpf_loop` with the body as a subprogram: bpfc now
+  emits BTF function info for programs with callbacks. The loop state lives
+  in the map value, so the verifier checks the body once (about 900
+  instructions) whatever the packet size.
 
 Fixes found along the way:
 - **`clone ... egress`** cloned to *ingress*: the local `BPF_F_EGRESS`
@@ -696,6 +877,16 @@ The existing tests give the same results before and after these changes.
 - IPv4 only, also as the UDP carriers' outer protocol. IPv6 passes through unprotected. Later, the same shim could ride
   in IPv4 (protocol 253): receiver offsets move by 20 bytes and decap becomes
   `bpf_skb_adjust_room` at the network layer.
+- No authentication of the dataplane's own frames (CAPS, reports, NAKs).
+  Options, in order of effort: (1) run it inside IPsec or WireGuard, or on a
+  link only the two ends reach (the protection most deployments need);
+  (2) a keyed MAC on CAPS frames only — SipHash-2-4 with a pre-shared 128-bit
+  key, a key id for rollover and the epochs as replay protection — which
+  stops forged negotiation at almost no cost, as a CAPS is sent every few
+  seconds; (3) the same MAC on reports and NAKs, which also stops forged
+  telemetry; (4) on every data frame, which costs a hash per packet. Keys
+  would go in a map written by `bpfc -w`, so they can be rotated without
+  regenerating.
 - UDP carriers: one peer per interface (point-to-point); peer learning has
   no authentication, so a host that can send to the port from inside
   `peer-learn-from` can take the peer's place (narrow it to the peer's ISP
